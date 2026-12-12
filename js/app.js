@@ -649,6 +649,8 @@
     title: () => $('#r-title').textContent,
     author: () => $('#r-author').textContent,
     goTo: cfi => go(cfi),
+    next: () => R.rendition ? R.rendition.next() : Promise.resolve(),
+    viewport: () => $('#viewer'),
     getTtsCfi: () => R.ttsCfi,
     saveTtsCfi: cfi => { R.ttsCfi = cfi; if (R.id) Store.updateBook(R.id, { ttsCfi: cfi }).catch(() => {}); },
     settings, saveSettings, toast,

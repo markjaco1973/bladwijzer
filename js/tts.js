@@ -21,7 +21,7 @@ window.BwTts = function (ctx) {
 
   const audio = new Audio();
   audio.preload = 'auto';
-  const S = { active: false, playing: false, loading: false, ptr: null, cur: null, gen: 0, needAuth: false, switching: false };
+  const S = { active: false, playing: false, loading: false, ptr: null, cur: null, gen: 0, needAuth: false, switching: false, turnAt: null };
   const sections = new Map();   // spine-index -> Promise<zin[]>
   const jobs = new Map();       // audio-sleutel -> Promise<Blob>
   let curUrl = null, puts = 0, hlWin = null, hlAnno = null, sampleAudio = null;
@@ -261,18 +261,56 @@ window.BwTts = function (ctx) {
       try { rend.annotations.highlight(S.cur.cfi, {}, null, 'bw-tts-hl'); hlAnno = S.cur.cfi; } catch {}
     }
   }
+  /* Waar staat deze zin echt op het scherm? Kijkt naar de getekende regels,
+     niet naar de paginagrenzen van epub.js (die lopen op smalle schermen te ver door).
+     null = niet getekend (ander hoofdstuk); first = begin staat op deze pagina;
+     frac = welk deel van de zin op deze pagina staat. */
+  function visibility(cfi) {
+    const rend = ctx.rendition();
+    let range = null;
+    try { range = rend && rend.getRange(cfi); } catch {}
+    if (!range) return null;
+    const win = range.startContainer.ownerDocument.defaultView, frame = win && win.frameElement;
+    if (!frame) return null;
+    const fr = frame.getBoundingClientRect(), vr = ctx.viewport().getBoundingClientRect();
+    const rects = Array.from(range.getClientRects()).filter(r => r.width > 1 && r.height > 1);
+    if (!rects.length) return null;
+    const inView = r => { const x = fr.left + r.left + 1; return x >= vr.left - 6 && x < vr.right; };
+    let vis = 0, total = 0, seen = false, after = false;
+    for (const r of rects) {
+      total += r.width;
+      if (inView(r)) { vis += r.width; seen = true; } else if (seen) after = true;
+    }
+    return { first: inView(rects[0]), frac: total ? vis / total : 1, continues: after };
+  }
+  const isVisible = cfi => { const v = visibility(cfi); return !!(v && v.first); };
+
   async function showSentence(s) {
-    S.cur = s;
-    if (!onPage(s.cfi, ctx.loc())) {
+    S.cur = s; S.turnAt = null;
+    if (!isVisible(s.cfi)) {
       const p = ctx.goTo(s.cfi);
       // met het scherm uit tekent de browser niet; dan niet wachten (bijwerken gebeurt bij terugkomen)
-      if (!document.hidden) await Promise.race([p, wait(2000)]);
+      if (!document.hidden) {
+        await Promise.race([p, wait(2000)]);
+        // epub.js komt soms een pagina te vroeg uit: doorbladeren tot de zin in beeld is
+        for (let i = 0; i < 3 && !isVisible(s.cfi) && visibility(s.cfi); i++) await Promise.race([ctx.next(), wait(1500)]);
+      }
     }
+    // loopt de zin door op de volgende pagina? Dan halverwege omslaan
+    const v = !document.hidden && visibility(s.cfi);
+    if (v && v.first && v.continues && v.frac > 0.05 && v.frac < 0.98) S.turnAt = v.frac;
     highlight();
   }
+  audio.addEventListener('timeupdate', () => {
+    if (!S.turnAt || !S.playing || !audio.duration || document.hidden) return;
+    if (audio.currentTime / audio.duration >= S.turnAt) {
+      S.turnAt = null;
+      Promise.race([ctx.next(), wait(1500)]).then(highlight);
+    }
+  });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && S.active && S.cur) {
-      if (!onPage(S.cur.cfi, ctx.loc())) Promise.resolve(ctx.goTo(S.cur.cfi)).then(highlight);
+      if (!isVisible(S.cur.cfi)) Promise.resolve(ctx.goTo(S.cur.cfi)).then(highlight);
       else highlight();
     }
   });
@@ -360,7 +398,7 @@ window.BwTts = function (ctx) {
     try {
       await ensureVoice();
       const last = ctx.getTtsCfi();
-      if (last && onPage(last, loc)) {
+      if (last && (isVisible(last) || (visibility(last) === null && onPage(last, loc)))) {
         const si = new ePub.CFI(last).spinePos;
         const i = ((await loadSection(si)) || []).findIndex(s => s.cfi === last);
         if (i >= 0) ptr = { si, i };
@@ -377,7 +415,7 @@ window.BwTts = function (ctx) {
     if (!enabled) return ctx.toast('Voorlezen is niet beschikbaar');
     if (!ensureAuth(play)) return;
     if (S.active && S.loading) { S.playing = true; update(); return; }
-    if (S.active && S.cur && audio.src && !audio.ended && onPage(S.cur.cfi, ctx.loc())) {
+    if (S.active && S.cur && audio.src && !audio.ended && isVisible(S.cur.cfi)) {
       S.playing = true; S.switching = true;
       audio.playbackRate = rate();
       audio.play().then(() => { S.switching = false; update(); highlight(); }).catch(() => { S.switching = false; start(); });
@@ -396,10 +434,10 @@ window.BwTts = function (ctx) {
     S.gen++;
     S.switching = true; audio.pause(); audio.removeAttribute('src'); audio.load(); S.switching = false;
     const cur = S.cur;
-    Object.assign(S, { active: false, playing: false, loading: false, ptr: null, cur: null });
+    Object.assign(S, { active: false, playing: false, loading: false, ptr: null, cur: null, turnAt: null });
     clearHighlight();
     if (!silent) update();
-    if (cur && !keepPage && !silent && !onPage(cur.cfi, ctx.loc())) ctx.goTo(cur.cfi);
+    if (cur && !keepPage && !silent && !isVisible(cur.cfi)) ctx.goTo(cur.cfi);
   }
 
   async function skip(dir) {
