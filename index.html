@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#2b2118">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>Bladwijzer</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<!-- ============ BIBLIOTHEEK ============ -->
+<section id="library">
+  <header class="lib-head">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" class="brand-mark" aria-hidden="true"><path d="M6 2h12a1 1 0 0 1 1 1v19l-7-4.5L5 22V3a1 1 0 0 1 1-1z"/></svg>
+      <h1>Bladwijzer</h1>
+    </div>
+    <button class="icon-btn" id="btn-app-settings" aria-label="Instellingen">
+      <svg viewBox="0 0 24 24"><path d="M19.4 13a7.5 7.5 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.6 7.6 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.5 7.5 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.6 7.6 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.6 7.6 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg>
+    </button>
+  </header>
+
+  <div id="offline-banner" hidden>Je bent offline — alleen boeken op je telefoon zijn te lezen.</div>
+
+  <div id="continue" hidden></div>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" class="tab active" data-tab="drive">
+      <svg viewBox="0 0 24 24"><path d="M19 18H6a4 4 0 0 1-.6-8A6 6 0 0 1 17 8.1 5 5 0 0 1 19 18z"/></svg> Drive
+    </button>
+    <button role="tab" class="tab" data-tab="device">
+      <svg viewBox="0 0 24 24"><path d="M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm0 3v13h10V5z"/></svg> Op telefoon
+    </button>
+  </nav>
+
+  <div id="tab-drive" class="tab-panel">
+    <div id="drive-state"></div>
+    <div id="drive-crumbs" class="crumbs"></div>
+    <div id="drive-list" class="book-list"></div>
+  </div>
+
+  <div id="tab-device" class="tab-panel" hidden>
+    <div id="device-info" class="muted small"></div>
+    <div id="device-list" class="book-list"></div>
+    <label class="btn ghost wide" id="import-label">
+      <input type="file" id="import-file" accept=".epub,application/epub+zip" hidden multiple>
+      + EPUB van telefoon toevoegen
+    </label>
+  </div>
+</section>
+
+<!-- ============ LEZER ============ -->
+<section id="reader" hidden>
+  <div id="viewer"></div>
+  <div id="statusline"><span id="st-chapter"></span><span id="st-progress"></span></div>
+  <div id="gesture" aria-hidden="true"></div>
+
+  <header id="r-top" class="bar top">
+    <button class="icon-btn" id="r-back" aria-label="Terug naar bibliotheek">
+      <svg viewBox="0 0 24 24"><path d="M15.4 5.4 14 4l-8 8 8 8 1.4-1.4L8.8 12z"/></svg>
+    </button>
+    <div class="r-title"><strong id="r-title"></strong><span id="r-author"></span></div>
+    <button class="icon-btn" id="r-download" aria-label="Download naar telefoon" hidden>
+      <svg viewBox="0 0 24 24"><path d="M19 18H6a4 4 0 0 1-.6-8A6 6 0 0 1 17 8.1 5 5 0 0 1 19 18zM12 9v5m-2.5-2.5L12 14l2.5-2.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+  </header>
+
+  <footer id="r-bottom" class="bar bottom">
+    <div class="r-progress">
+      <span id="r-chapter" class="r-chapter"></span>
+      <input type="range" id="r-slider" min="0" max="1000" value="0" aria-label="Positie in boek">
+      <span id="r-pct" class="r-pct">0%</span>
+    </div>
+    <div class="r-actions">
+      <button id="r-open-toc"><svg viewBox="0 0 24 24"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h10v2H4z"/></svg><span>Inhoud</span></button>
+      <button id="r-open-format"><svg viewBox="0 0 24 24"><path d="M9 4h2l5 14h-2l-1.3-3.6H7.3L6 18H4zm-1 8.4h4L10 6.8zM17 13h2v2h2v2h-2v2h-2v-2h-2v-2h2z"/></svg><span>Opmaak</span></button>
+      <button id="r-open-light"><svg viewBox="0 0 24 24"><path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zM11 1h2v3h-2zm0 19h2v3h-2zM1 11h3v2H1zm19 0h3v2h-3zM4.2 5.6l1.4-1.4 2.1 2.1-1.4 1.4zm12.1 12.1 1.4-1.4 2.1 2.1-1.4 1.4zM4.2 18.4l2.1-2.1 1.4 1.4-2.1 2.1zM16.3 6.3l2.1-2.1 1.4 1.4-2.1 2.1z"/></svg><span>Licht</span></button>
+    </div>
+  </footer>
+
+  <!-- Opmaak -->
+  <div id="sheet-format" class="sheet" hidden>
+    <div class="sheet-grip"></div>
+    <div class="row">
+      <span class="lbl">Letters</span>
+      <button class="step" data-step="fontSize" data-dir="-1" aria-label="Kleiner">A−</button>
+      <input type="range" id="set-fontSize" min="12" max="40" step="1">
+      <button class="step" data-step="fontSize" data-dir="1" aria-label="Groter">A+</button>
+      <output id="out-fontSize"></output>
+    </div>
+    <div class="row">
+      <span class="lbl">Regels</span>
+      <button class="step" data-step="lineHeight" data-dir="-1" aria-label="Minder regelafstand">−</button>
+      <input type="range" id="set-lineHeight" min="1" max="2.4" step="0.05">
+      <button class="step" data-step="lineHeight" data-dir="1" aria-label="Meer regelafstand">+</button>
+      <output id="out-lineHeight"></output>
+    </div>
+    <div class="row">
+      <span class="lbl">Marges</span>
+      <button class="step" data-step="margin" data-dir="-1" aria-label="Smallere marge">−</button>
+      <input type="range" id="set-margin" min="0" max="48" step="2">
+      <button class="step" data-step="margin" data-dir="1" aria-label="Bredere marge">+</button>
+      <output id="out-margin"></output>
+    </div>
+    <div class="row">
+      <span class="lbl">Lettertype</span>
+      <div class="seg" data-setting="font">
+        <button data-val="orig">Origineel</button>
+        <button data-val="serif" style="font-family:'Noto Serif',Georgia,serif">Serif</button>
+        <button data-val="sans" style="font-family:Roboto,'Segoe UI',sans-serif">Schreefloos</button>
+      </div>
+    </div>
+    <div class="row">
+      <span class="lbl">Uitlijning</span>
+      <div class="seg" data-setting="align">
+        <button data-val="justify">Uitvullen</button>
+        <button data-val="left">Links</button>
+      </div>
+    </div>
+    <div class="row">
+      <span class="lbl">Thema</span>
+      <div class="swatches" data-setting="theme">
+        <button data-val="day" class="sw sw-day" aria-label="Dag">Aa</button>
+        <button data-val="sepia" class="sw sw-sepia" aria-label="Sepia">Aa</button>
+        <button data-val="green" class="sw sw-green" aria-label="Groen">Aa</button>
+        <button data-val="night" class="sw sw-night" aria-label="Nacht">Aa</button>
+        <button data-val="black" class="sw sw-black" aria-label="Zwart">Aa</button>
+      </div>
+    </div>
+    <p class="hint">Tip: knijp met twee vingers op de tekst om de letters groter of kleiner te maken.</p>
+  </div>
+
+  <!-- Licht -->
+  <div id="sheet-light" class="sheet" hidden>
+    <div class="sheet-grip"></div>
+    <div class="row">
+      <span class="lbl">Helderheid</span>
+      <svg viewBox="0 0 24 24" class="mini"><circle cx="12" cy="12" r="4"/></svg>
+      <input type="range" id="set-brightness" min="5" max="100" step="1">
+      <svg viewBox="0 0 24 24" class="mini big"><path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zM11 1h2v3h-2zm0 19h2v3h-2zM1 11h3v2H1zm19 0h3v2h-3z"/></svg>
+      <output id="out-brightness"></output>
+    </div>
+    <div class="row">
+      <span class="lbl">Warm licht</span>
+      <input type="range" id="set-warmth" min="0" max="60" step="1">
+      <output id="out-warmth"></output>
+    </div>
+    <div class="row toggle-row">
+      <span class="lbl">Scherm aan houden tijdens lezen</span>
+      <label class="switch"><input type="checkbox" id="set-keepAwake"><span></span></label>
+    </div>
+    <p class="hint">Tip: veeg op de <b>linkerrand</b> van het scherm omhoog of omlaag om de helderheid direct te regelen — net als in Moon+.</p>
+  </div>
+
+  <!-- Inhoudsopgave -->
+  <aside id="toc" class="drawer" hidden>
+    <header><strong>Inhoud</strong><button class="icon-btn" id="toc-close" aria-label="Sluiten"><svg viewBox="0 0 24 24"><path d="M18.3 5.7 16.9 4.3 12 9.2 7.1 4.3 5.7 5.7 10.6 10.6 5.7 15.5l1.4 1.4 4.9-4.9 4.9 4.9 1.4-1.4-4.9-4.9z"/></svg></button></header>
+    <ol id="toc-list"></ol>
+  </aside>
+
+  <div id="r-loading"><div class="spinner"></div><p id="r-loading-text">Boek openen…</p></div>
+  <div id="hud" hidden></div>
+  <div id="warm"></div>
+  <div id="dim"></div>
+</section>
+
+<!-- ============ APP-INSTELLINGEN ============ -->
+<dialog id="dlg-settings">
+  <form method="dialog" class="dlg">
+    <h2>Instellingen</h2>
+
+    <h3>Google Drive</h3>
+    <p id="set-drive-status" class="muted small"></p>
+    <div class="btn-row">
+      <button type="button" class="btn" id="btn-pick-folder">Boekenmap kiezen</button>
+      <button type="button" class="btn ghost" id="btn-disconnect">Afmelden</button>
+    </div>
+
+    <details>
+      <summary>Google Client-ID (eenmalig instellen)</summary>
+      <p class="muted small">Nodig om met jouw Google Drive te praten. Zie de handleiding <code>INSTALLATIE.md</code>.</p>
+      <input type="text" id="set-clientid" placeholder="1234…apps.googleusercontent.com" autocomplete="off" spellcheck="false">
+      <button type="button" class="btn ghost" id="btn-save-clientid">Opslaan</button>
+    </details>
+
+    <h3>Opslag op telefoon</h3>
+    <p id="set-storage" class="muted small"></p>
+
+    <div class="btn-row end"><button class="btn" value="close">Klaar</button></div>
+  </form>
+</dialog>
+
+<!-- ============ MAP KIEZEN ============ -->
+<dialog id="dlg-folder">
+  <div class="dlg">
+    <h2>Kies je boekenmap</h2>
+    <div id="fp-crumbs" class="crumbs"></div>
+    <ul id="fp-list" class="folder-list"></ul>
+    <details>
+      <summary>Of plak een link naar de map</summary>
+      <input type="text" id="fp-link" placeholder="https://drive.google.com/drive/folders/…">
+      <button type="button" class="btn ghost" id="fp-link-use">Gebruik deze link</button>
+    </details>
+    <div class="btn-row end">
+      <button type="button" class="btn ghost" id="fp-cancel">Annuleren</button>
+      <button type="button" class="btn" id="fp-choose">Kies deze map</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- ============ BOEK-MENU ============ -->
+<dialog id="dlg-book">
+  <div class="dlg">
+    <h2 id="bm-title"></h2>
+    <p id="bm-sub" class="muted small"></p>
+    <div class="menu-list" id="bm-actions"></div>
+  </div>
+</dialog>
+
+<div id="toast" hidden></div>
+
+<script src="js/config.js"></script>
+<script src="vendor/jszip.min.js"></script>
+<script src="vendor/epub.min.js"></script>
+<script src="js/store.js"></script>
+<script src="js/drive.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

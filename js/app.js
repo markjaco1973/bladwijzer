@@ -1,0 +1,706 @@
+/* Bladwijzer — bibliotheek + lezer */
+(() => {
+  'use strict';
+
+  /* ---------- hulpjes ---------- */
+  const $ = s => document.querySelector(s);
+  const $$ = s => Array.from(document.querySelectorAll(s));
+  function el(tag, attrs = {}, ...kids) {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v == null || v === false) continue;
+      if (k === 'class') n.className = v;
+      else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+      else if (k === 'html') n.innerHTML = v;
+      else n.setAttribute(k, v);
+    }
+    for (const k of kids.flat()) if (k != null) n.append(k.nodeType ? k : document.createTextNode(k));
+    return n;
+  }
+  const icon = path => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.innerHTML = path; return s; };
+  const ICONS = {
+    cloudDown: '<path d="M19 18H6a4 4 0 0 1-.6-8A6 6 0 0 1 17 8.1 5 5 0 0 1 19 18zM12 9v5m-2.5-2.5L12 14l2.5-2.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+    check: '<path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1.5 14.5-4-4 1.4-1.4 2.6 2.6 5.6-5.6 1.4 1.4z"/>',
+    more: '<path d="M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/>',
+    folder: '<path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8z"/>',
+    phone: '<path d="M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm0 3v13h10V5z"/>',
+    sun: '<path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zM11 1h2v3h-2zm0 19h2v3h-2zM1 11h3v2H1zm19 0h3v2h-3z"/>',
+    text: '<path d="M9 4h2l5 14h-2l-1.3-3.6H7.3L6 18H4zm-1 8.4h4L10 6.8z"/>',
+  };
+  let toastTimer;
+  function toast(msg, ms = 3200) {
+    const t = $('#toast'); t.textContent = msg; t.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.hidden = true), ms);
+  }
+  const fmtSize = b => b > 1048576 ? (b / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.round(b / 1024)) + ' kB';
+  const cleanName = n => String(n || '').replace(/\.epub$/i, '').replace(/[_]+/g, ' ').trim();
+  const hash = s => { let h = 0; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) | 0; return Math.abs(h); };
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const online = () => navigator.onLine;
+
+  /* ---------- instellingen ---------- */
+  const DEFAULTS = { fontSize: 20, lineHeight: 1.55, margin: 18, font: 'orig', align: 'justify', theme: 'sepia', brightness: 100, warmth: 0, keepAwake: true };
+  const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('bw.reader') || '{}'));
+  const saveSettings = () => localStorage.setItem('bw.reader', JSON.stringify(settings));
+  const THEMES = {
+    day:   { bg: '#fbf8f1', fg: '#1f1d1a', link: '#8a3324' },
+    sepia: { bg: '#f1e4c8', fg: '#3b2d1e', link: '#8a3324' },
+    green: { bg: '#d9e6d0', fg: '#1f2e1f', link: '#2f5d3a' },
+    night: { bg: '#23272e', fg: '#c9ccd1', link: '#e0a27a' },
+    black: { bg: '#000000', fg: '#a8a8a8', link: '#c98d6a' },
+  };
+  const FONTS = { serif: "'Noto Serif', 'Literata', Georgia, serif", sans: "Roboto, 'Noto Sans', 'Segoe UI', sans-serif" };
+  const STEPS = { fontSize: [1, 12, 40], lineHeight: [0.05, 1, 2.4], margin: [2, 0, 48] };
+
+  /* ---------- toestand ---------- */
+  let deviceIds = new Set();                 // boeken die op de telefoon staan
+  const downloading = new Map();             // id -> voortgang 0..1
+  let folder = JSON.parse(localStorage.getItem('bw.folder') || 'null'); // gekozen boekenmap
+  let driveStack = folder ? [folder] : [];   // submappen-pad in de Drive-tab
+  let currentTab = localStorage.getItem('bw.tab') || 'drive';
+
+  /* =====================================================================
+     BIBLIOTHEEK
+     ===================================================================== */
+  function coverEl(meta, title) {
+    if (meta && meta.cover) return el('div', { class: 'cover' }, el('img', { src: meta.cover, alt: '' }));
+    const h = hash(title) % 360;
+    return el('div', { class: 'cover gen', style: `background:linear-gradient(160deg,hsl(${h} 38% 38%),hsl(${(h + 30) % 360} 45% 22%))` }, el('span', {}, title));
+  }
+  const pbar = pct => el('div', { class: 'pbar' }, el('i', { style: `width:${Math.round((pct || 0) * 100)}%` }));
+
+  async function renderLibrary() {
+    deviceIds = new Set(await Store.fileIds());
+    $('#offline-banner').hidden = online();
+    await renderContinue();
+    if (currentTab === 'drive') await renderDrive(); else await renderDevice();
+  }
+
+  async function renderContinue() {
+    const box = $('#continue');
+    const books = (await Store.allBooks()).filter(b => b.lastRead && (deviceIds.has(b.id) || (b.source === 'drive' && online())));
+    books.sort((a, b) => b.lastRead - a.lastRead);
+    const b = books[0];
+    box.hidden = !b; box.innerHTML = '';
+    if (!b) return;
+    const title = b.title || cleanName(b.name);
+    box.append(el('button', { class: 'continue-card', onclick: () => tapBook(b) },
+      coverEl(b, title),
+      el('div', { style: 'flex:1;min-width:0' },
+        el('div', { class: 'k' }, 'Verder lezen'),
+        el('div', { class: 't' }, title),
+        pbar(b.pos && b.pos.pct),
+        el('div', { style: 'font-size:12.5px;opacity:.75;margin-top:6px' },
+          (b.pos && b.pos.pct ? Math.round(b.pos.pct * 100) + '% gelezen' : 'Net begonnen') + (b.pos && b.pos.chapter ? ' · ' + b.pos.chapter : ''))
+      )));
+  }
+
+  function bookRow(entry, meta, { menu = false } = {}) {
+    const title = (meta && meta.title) || cleanName(entry.name);
+    const onDevice = deviceIds.has(entry.id);
+    const prog = downloading.get(entry.id);
+    const canRead = onDevice || online();
+    let act;
+    if (prog != null) act = el('span', { class: 'dl-progress' }, Math.round(prog * 100) + '%');
+    else if (menu) act = el('button', { class: 'icon-btn act', 'aria-label': 'Meer', onclick: e => { e.stopPropagation(); bookMenu(entry, meta); } }, icon(ICONS.more));
+    else if (onDevice) act = el('button', { class: 'icon-btn act on', 'aria-label': 'Op telefoon — opties', onclick: e => { e.stopPropagation(); bookMenu(entry, meta); } }, icon(ICONS.check));
+    else act = el('button', { class: 'icon-btn act', 'aria-label': 'Download naar telefoon', disabled: !online() || null, onclick: e => { e.stopPropagation(); downloadBook(entry); } }, icon(ICONS.cloudDown));
+
+    const metaLine = [];
+    if (meta && meta.pos && meta.pos.pct) metaLine.push(pbar(meta.pos.pct), el('span', {}, Math.round(meta.pos.pct * 100) + '%'));
+    if (onDevice) metaLine.push(el('span', { class: 'badge' }, icon(ICONS.phone), 'op telefoon'));
+    else if (entry.size) metaLine.push(el('span', {}, fmtSize(entry.size)));
+
+    return el('div', { class: 'book' + (canRead ? '' : ' unavailable'), role: 'button', tabindex: 0, onclick: () => tapBook({ ...entry, ...(meta || {}), id: entry.id, name: entry.name || (meta && meta.name) }) },
+      coverEl(meta, title),
+      el('div', { class: 'info' },
+        el('div', { class: 't' }, title),
+        meta && meta.author ? el('div', { class: 'a' }, meta.author) : null,
+        el('div', { class: 'meta' }, metaLine)),
+      act);
+  }
+
+  function emptyState(title, text, btnLabel, onclick) {
+    return el('div', { class: 'empty' }, el('h3', {}, title), el('p', {}, text), btnLabel ? el('button', { class: 'btn', onclick }, btnLabel) : null);
+  }
+
+  async function renderDrive() {
+    const state = $('#drive-state'), list = $('#drive-list'), crumbs = $('#drive-crumbs');
+    state.innerHTML = ''; list.innerHTML = ''; crumbs.innerHTML = '';
+
+    if (!Drive.clientId()) {
+      state.append(emptyState('Koppel je Google Drive', 'Stel eenmalig je Google Client-ID in. Daarna verschijnen je EPUB-boeken hier automatisch.', 'Naar instellingen', openSettings));
+      return;
+    }
+    if (!Drive.wasConnected() && !folder) {
+      state.append(emptyState('Verbind met Google Drive', 'Bladwijzer leest de boeken uit jouw boekenmap. Er wordt niets gewijzigd in je Drive.', 'Verbind met Google Drive', connectThen(() => openFolderPicker())));
+      return;
+    }
+    if (!folder) {
+      state.append(emptyState('Kies je boekenmap', 'Wijs de map in Google Drive aan waar je EPUB-boeken staan.', 'Boekenmap kiezen', connectThen(() => openFolderPicker())));
+      return;
+    }
+
+    // kruimelpad
+    driveStack.forEach((f, i) => {
+      if (i) crumbs.append(el('span', { class: 'sep' }, '›'));
+      crumbs.append(el('button', { onclick: () => { driveStack = driveStack.slice(0, i + 1); renderDrive(); } }, f.name));
+    });
+
+    const cur = driveStack[driveStack.length - 1];
+    const cacheKey = 'bw.list.' + cur.id;
+    let files = JSON.parse(localStorage.getItem(cacheKey) || 'null');
+    let stale = true;
+
+    if (online() && Drive.token()) {
+      if (!files) list.append(el('div', { class: 'empty' }, el('div', { class: 'spinner', style: 'margin:auto' })));
+      try {
+        files = await Drive.list(cur.id);
+        localStorage.setItem(cacheKey, JSON.stringify(files));
+        stale = false;
+      } catch (e) {
+        if (!files) { list.innerHTML = ''; state.append(emptyState('Kon de map niet lezen', e.message, e.needAuth ? 'Opnieuw verbinden' : 'Opnieuw proberen', e.needAuth ? connectThen(renderDrive) : renderDrive)); return; }
+      }
+    }
+    if (stale && online() && !Drive.token()) {
+      state.append(el('div', { class: 'muted small', style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px' },
+        el('span', {}, files ? 'Lijst van je vorige bezoek.' : 'Verbind om je boeken te zien.'),
+        el('button', { class: 'btn ghost', style: 'padding:6px 14px', onclick: connectThen(renderDrive) }, 'Verbinden')));
+    }
+    list.innerHTML = '';
+    if (!files) { if (!online()) state.append(emptyState('Offline', 'Deze map is nog niet eerder geladen. Je gedownloade boeken vind je onder "Op telefoon".')); return; }
+
+    const metas = new Map((await Store.allBooks()).map(b => [b.id, b]));
+    const folders = files.filter(f => f.isFolder), books = files.filter(f => !f.isFolder);
+    folders.forEach(f => list.append(el('button', { class: 'folder', onclick: () => { driveStack.push({ id: f.id, name: f.name }); renderDrive(); } }, icon(ICONS.folder), f.name)));
+    books.forEach(f => list.append(bookRow({ ...f, source: 'drive' }, metas.get(f.id))));
+    if (!folders.length && !books.length) list.append(emptyState('Geen boeken gevonden', 'Er staan (nog) geen .epub-bestanden in deze map.'));
+  }
+
+  async function renderDevice() {
+    const list = $('#device-list'); list.innerHTML = '';
+    const books = (await Store.allBooks()).filter(b => deviceIds.has(b.id));
+    books.sort((a, b) => (b.lastRead || 0) - (a.lastRead || 0) || (a.title || a.name).localeCompare(b.title || b.name));
+    if (!books.length) list.append(emptyState('Nog niets op je telefoon', 'Tik in de Drive-lijst op het wolkje om een boek te downloaden. Dan kun je het ook offline lezen.'));
+    books.forEach(b => list.append(bookRow(b, b, { menu: true })));
+    const total = books.reduce((s, b) => s + (b.size || 0), 0);
+    $('#device-info').textContent = books.length ? `${books.length} boek${books.length > 1 ? 'en' : ''} · ${fmtSize(total)}` : '';
+  }
+
+  /* Verbinden moet direct in de tik gebeuren (pop-up). */
+  function connectThen(after) {
+    return () => {
+      if (!online()) return toast('Je bent offline');
+      if (Drive.token()) return after();
+      Drive.connect().then(after).catch(e => toast(e.message));
+    };
+  }
+
+  function tapBook(entry) {
+    if (!deviceIds.has(entry.id)) {
+      if (!online()) return toast('Dit boek staat niet op je telefoon. Download het als je weer online bent.');
+      if (!Drive.token()) return Drive.connect().then(() => openBook(entry)).catch(e => toast(e.message));
+    }
+    openBook(entry);
+  }
+
+  /* ---------- downloaden / verwijderen ---------- */
+  async function downloadBook(entry) {
+    if (downloading.has(entry.id)) return;
+    if (!Drive.token()) return Drive.connect().then(() => downloadBook(entry)).catch(e => toast(e.message));
+    downloading.set(entry.id, 0); refreshLists();
+    let last = 0;
+    try {
+      const blob = await Drive.download(entry.id, entry.size, p => {
+        downloading.set(entry.id, p);
+        if (Date.now() - last > 250) { last = Date.now(); refreshLists(); }
+      });
+      await Store.putFile(entry.id, blob);
+      const meta = await extractMeta(blob).catch(() => ({}));
+      await Store.updateBook(entry.id, { name: entry.name, size: blob.size, modifiedTime: entry.modifiedTime, source: 'drive', downloadedAt: Date.now(), ...meta });
+      if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+      toast('Op je telefoon gezet — ook offline te lezen');
+    } catch (e) {
+      toast('Downloaden mislukt: ' + e.message);
+    } finally {
+      downloading.delete(entry.id);
+      renderLibrary();
+    }
+  }
+  let refreshQueued = false;
+  function refreshLists() {
+    if (refreshQueued) return; refreshQueued = true;
+    requestAnimationFrame(async () => {
+      refreshQueued = false;
+      // alleen de voortgangslabels bijwerken zou netter zijn; lijsten zijn klein genoeg
+      if (currentTab === 'drive') {
+        const cur = driveStack[driveStack.length - 1]; if (!cur) return;
+        const files = JSON.parse(localStorage.getItem('bw.list.' + cur.id) || '[]');
+        const metas = new Map((await Store.allBooks()).map(b => [b.id, b]));
+        const list = $('#drive-list'); list.innerHTML = '';
+        files.filter(f => f.isFolder).forEach(f => list.append(el('button', { class: 'folder', onclick: () => { driveStack.push({ id: f.id, name: f.name }); renderDrive(); } }, icon(ICONS.folder), f.name)));
+        files.filter(f => !f.isFolder).forEach(f => list.append(bookRow({ ...f, source: 'drive' }, metas.get(f.id))));
+      }
+    });
+  }
+
+  async function removeFromDevice(entry) {
+    await Store.deleteFile(entry.id);
+    if (entry.source === 'local') { await Store.putBook({ id: entry.id, deleted: true }); }
+    toast('Van je telefoon verwijderd' + (entry.source === 'drive' ? ' (staat nog in Drive)' : ''));
+    renderLibrary();
+  }
+
+  function bookMenu(entry, meta) {
+    const d = $('#dlg-book'), acts = $('#bm-actions');
+    const title = (meta && meta.title) || cleanName(entry.name);
+    $('#bm-title').textContent = title;
+    $('#bm-sub').textContent = [meta && meta.author, deviceIds.has(entry.id) ? 'op telefoon' : 'in Drive', entry.size || (meta && meta.size) ? fmtSize(entry.size || meta.size) : ''].filter(Boolean).join(' · ');
+    acts.innerHTML = '';
+    const add = (label, fn, cls) => acts.append(el('button', { class: cls, onclick: () => { d.close(); fn(); } }, label));
+    add('Lezen', () => tapBook({ ...entry, ...(meta || {}) }));
+    if (!deviceIds.has(entry.id) && (entry.source || (meta && meta.source)) === 'drive') add('Downloaden naar telefoon', () => downloadBook(entry));
+    if (meta && meta.pos) add('Leespositie wissen (opnieuw beginnen)', async () => { await Store.updateBook(entry.id, { pos: null, lastRead: null }); renderLibrary(); });
+    if (deviceIds.has(entry.id)) add('Verwijderen van telefoon', () => removeFromDevice({ ...entry, source: (meta && meta.source) || entry.source }), 'danger');
+    add('Annuleren', () => {});
+    d.showModal();
+  }
+
+  /* ---------- EPUB van telefoon importeren ---------- */
+  $('#import-file').addEventListener('change', async e => {
+    const files = Array.from(e.target.files || []);
+    for (const f of files) {
+      const id = 'local:' + f.name + ':' + f.size;
+      await Store.putFile(id, f);
+      const meta = await extractMeta(f).catch(() => ({}));
+      await Store.updateBook(id, { name: f.name, size: f.size, source: 'local', deleted: false, downloadedAt: Date.now(), ...meta });
+    }
+    e.target.value = '';
+    if (files.length) toast(files.length === 1 ? 'Boek toegevoegd' : files.length + ' boeken toegevoegd');
+    renderLibrary();
+  });
+
+  /* Titel, auteur en omslag uit een EPUB halen. */
+  async function extractMeta(blob) {
+    const book = ePub(await blob.arrayBuffer());
+    try {
+      await book.ready;
+      const md = await book.loaded.metadata;
+      const out = { title: (md.title || '').trim() || undefined, author: (md.creator || '').trim() || undefined };
+      try { const url = await book.coverUrl(); if (url) out.cover = await thumb(url); } catch {}
+      return out;
+    } finally { book.destroy(); }
+  }
+  function thumb(url) {
+    return new Promise(resolve => {
+      const img = new Image();
+      img.onload = () => {
+        const w = 180, h = Math.round(w * img.naturalHeight / img.naturalWidth) || 270;
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        c.getContext('2d').drawImage(img, 0, 0, w, h);
+        resolve(c.toDataURL('image/jpeg', 0.82));
+      };
+      img.onerror = () => resolve(undefined);
+      img.src = url;
+    });
+  }
+
+  /* ---------- tabs ---------- */
+  function setTab(t) {
+    currentTab = t; localStorage.setItem('bw.tab', t);
+    $$('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === t));
+    $('#tab-drive').hidden = t !== 'drive'; $('#tab-device').hidden = t !== 'device';
+    renderLibrary();
+  }
+  $$('.tab').forEach(b => b.addEventListener('click', () => setTab(b.dataset.tab)));
+
+  /* ---------- instellingen-dialoog ---------- */
+  async function openSettings() {
+    const d = $('#dlg-settings');
+    $('#set-clientid').value = localStorage.getItem('bw.clientId') || '';
+    $('#set-drive-status').textContent = !Drive.clientId() ? 'Nog geen Client-ID ingesteld.'
+      : (Drive.wasConnected() ? 'Verbonden' : 'Niet verbonden') + (folder ? ` · boekenmap: “${folder.name}”` : ' · nog geen boekenmap gekozen');
+    $('#btn-disconnect').hidden = !Drive.wasConnected();
+    let st = '';
+    if (navigator.storage && navigator.storage.estimate) {
+      const { usage, quota } = await navigator.storage.estimate();
+      st = `In gebruik: ${fmtSize(usage || 0)} van ongeveer ${fmtSize(quota || 0)} beschikbaar.`;
+    }
+    $('#set-storage').textContent = st;
+    d.showModal();
+  }
+  $('#btn-app-settings').addEventListener('click', openSettings);
+  $('#btn-save-clientid').addEventListener('click', () => {
+    const v = $('#set-clientid').value.trim();
+    if (v && !/\.apps\.googleusercontent\.com$/.test(v)) return toast('Dat lijkt geen geldige Client-ID (eindigt op .apps.googleusercontent.com)');
+    if (v) localStorage.setItem('bw.clientId', v); else localStorage.removeItem('bw.clientId');
+    Drive.loadGis().catch(() => {});
+    toast('Opgeslagen'); $('#dlg-settings').close(); renderLibrary();
+  });
+  $('#btn-pick-folder').addEventListener('click', () => { $('#dlg-settings').close(); connectThen(openFolderPicker)(); });
+  $('#btn-disconnect').addEventListener('click', () => { Drive.disconnect(); toast('Afgemeld bij Google'); $('#dlg-settings').close(); renderLibrary(); });
+
+  /* ---------- boekenmap kiezen ---------- */
+  let fpStack = [];
+  function openFolderPicker() {
+    fpStack = [{ id: 'root', name: 'Mijn Drive' }];
+    $('#dlg-folder').showModal();
+    renderFolderPicker();
+  }
+  async function renderFolderPicker() {
+    const ul = $('#fp-list'), cr = $('#fp-crumbs');
+    cr.innerHTML = ''; ul.innerHTML = '<li class="muted">Laden…</li>';
+    fpStack.forEach((f, i) => {
+      if (i) cr.append(el('span', { class: 'sep' }, '›'));
+      cr.append(el('button', { onclick: () => { fpStack = fpStack.slice(0, i + 1); renderFolderPicker(); } }, f.name));
+    });
+    try {
+      const fs = await Drive.list(fpStack[fpStack.length - 1].id, { foldersOnly: true });
+      ul.innerHTML = '';
+      if (!fs.length) ul.append(el('li', { class: 'muted' }, 'Geen submappen. Kies deze map of ga terug.'));
+      fs.forEach(f => ul.append(el('li', {}, el('button', { onclick: () => { fpStack.push({ id: f.id, name: f.name }); renderFolderPicker(); } }, icon(ICONS.folder), f.name))));
+    } catch (e) { ul.innerHTML = ''; ul.append(el('li', { class: 'muted' }, e.message)); }
+  }
+  function chooseFolder(f) {
+    folder = f; driveStack = [f];
+    localStorage.setItem('bw.folder', JSON.stringify(f));
+    $('#dlg-folder').close(); setTab('drive');
+    toast('Boekenmap: ' + f.name);
+  }
+  $('#fp-choose').addEventListener('click', () => chooseFolder(fpStack[fpStack.length - 1]));
+  $('#fp-cancel').addEventListener('click', () => $('#dlg-folder').close());
+  $('#fp-link-use').addEventListener('click', async () => {
+    const id = Drive.folderIdFromLink($('#fp-link').value);
+    if (!id) return toast('Geen maplink herkend');
+    try { chooseFolder({ id, name: await Drive.folderName(id) }); } catch (e) { toast(e.message); }
+  });
+
+  /* =====================================================================
+     LEZER
+     ===================================================================== */
+  const R = { book: null, rendition: null, id: null, entry: null, loc: null, tocFlat: [], locationsReady: false, wake: null, saveTimer: null };
+
+  async function openBook(entry) {
+    const id = entry.id;
+    R.id = id; R.entry = entry; R.locationsReady = false;
+    $('#library').hidden = true; $('#reader').hidden = false;
+    $('#reader').classList.remove('ui');
+    $('#r-loading').hidden = false; $('#r-loading-text').textContent = 'Boek openen…';
+    $('#r-title').textContent = entry.title || cleanName(entry.name); $('#r-author').textContent = entry.author || '';
+    $('#r-download').hidden = deviceIds.has(id) || entry.source !== 'drive';
+    $('#st-chapter').textContent = ''; $('#st-progress').textContent = '';
+    applyLight(); applyThemeVars();
+    if (history.state?.reader !== id) history.pushState({ reader: id }, '');
+    requestWake();
+
+    try {
+      let blob = await Store.getFile(id);
+      if (!blob) {
+        $('#r-loading-text').textContent = 'Ophalen uit Google Drive…';
+        blob = await Drive.download(id, entry.size, p => ($('#r-loading-text').textContent = `Ophalen uit Google Drive… ${Math.round(p * 100)}%`));
+      }
+      if (R.id !== id) return; // intussen gesloten
+      const meta = (await Store.getBook(id)) || {};
+      R.prevPct = meta.pos && meta.pos.pct;
+      const book = ePub(await blob.arrayBuffer());
+      R.book = book;
+      const rendition = book.renderTo('viewer', { width: '100%', height: '100%', flow: 'paginated', spread: 'none', allowScriptedContent: false });
+      R.rendition = rendition;
+      rendition.hooks.content.register(c => styleContents(c));
+      rendition.on('relocated', onRelocated);
+
+      await rendition.display(meta.pos && meta.pos.cfi ? meta.pos.cfi : undefined).catch(() => rendition.display());
+      $('#r-loading').hidden = true;
+
+      // metadata, inhoud, omslag
+      book.loaded.metadata.then(md => {
+        const title = (md.title || '').trim(), author = (md.creator || '').trim();
+        if (title) $('#r-title').textContent = title;
+        $('#r-author').textContent = author;
+        const patch = { name: entry.name || meta.name, source: entry.source || meta.source || 'drive', size: entry.size || meta.size || blob.size };
+        if (title) patch.title = title; if (author) patch.author = author;
+        Store.updateBook(id, patch);
+      });
+      if (!meta.cover) book.coverUrl().then(u => u && thumb(u)).then(c => c && Store.updateBook(id, { cover: c })).catch(() => {});
+      book.loaded.navigation.then(nav => buildToc(nav.toc));
+
+      // paginalocaties voor percentage en schuifbalk
+      const cached = await Store.get('loc:' + id);
+      await book.ready;
+      if (R.book !== book) return;
+      if (cached) book.locations.load(cached);
+      else { await book.locations.generate(1200); if (R.book !== book) return; Store.set('loc:' + id, book.locations.save()); }
+      R.locationsReady = true;
+      if (R.loc) onRelocated(R.loc);
+    } catch (e) {
+      console.error(e);
+      if (R.id === id) { toast('Kon dit boek niet openen: ' + (e.message || e)); closeReader(true); }
+    }
+  }
+
+  function closeReader(fromCode) {
+    flushSave();
+    if (R.book) { try { R.book.destroy(); } catch {} }
+    Object.assign(R, { book: null, rendition: null, id: null, entry: null, loc: null, locationsReady: false });
+    $('#viewer').innerHTML = '';
+    closeSheets(); $('#toc').hidden = true;
+    $('#reader').hidden = true; $('#library').hidden = false;
+    releaseWake();
+    document.querySelector('meta[name=theme-color]').content = '#2b2118';
+    if (fromCode && history.state?.reader) history.back();
+    renderLibrary();
+  }
+  window.addEventListener('popstate', () => { if (!$('#reader').hidden) closeReader(false); });
+  $('#r-back').addEventListener('click', () => history.state?.reader ? history.back() : closeReader(false));
+  $('#r-download').addEventListener('click', () => { const e = R.entry; $('#r-download').hidden = true; downloadBook(e); });
+
+  /* Naar een plek springen en daarna de voortgang zeker bijwerken (epub.js meldt dat niet altijd). */
+  function go(target) {
+    if (!R.rendition) return;
+    const rend = R.rendition;
+    return rend.display(target).then(() => Promise.resolve(rend.currentLocation())).then(l => {
+      if (rend === R.rendition && l && l.start) onRelocated(l);
+    }).catch(() => {});
+  }
+
+  function onRelocated(loc) {
+    R.loc = loc;
+    const start = loc.start;
+    const chapter = chapterFor(start.href);
+    let pct = null;
+    if (R.locationsReady && R.book) pct = R.book.locations.percentageFromCfi(start.cfi);
+    const pg = start.displayed ? `${start.displayed.page}/${start.displayed.total}` : '';
+    $('#st-chapter').textContent = chapter;
+    $('#st-progress').textContent = [pg, pct != null ? Math.round(pct * 100) + '%' : ''].filter(Boolean).join('  ·  ');
+    $('#r-chapter').textContent = chapter;
+    $('#r-pct').textContent = pct != null ? Math.round(pct * 100) + '%' : '…';
+    $('#r-slider').disabled = pct == null;
+    if (pct != null && !sliderDragging) $('#r-slider').value = Math.round(pct * 1000);
+    queueSave({ cfi: start.cfi, pct: pct != null ? pct : R.prevPct || 0, chapter });
+  }
+  function queueSave(pos) {
+    R.pendingPos = pos;
+    clearTimeout(R.saveTimer); R.saveTimer = setTimeout(flushSave, 700);
+  }
+  function flushSave() {
+    clearTimeout(R.saveTimer);
+    if (R.pendingPos && R.id) Store.updateBook(R.id, { pos: R.pendingPos, lastRead: Date.now() });
+    R.pendingPos = null;
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) flushSave(); else if (!$('#reader').hidden) requestWake();
+  });
+  window.addEventListener('pagehide', flushSave);
+
+  /* ---------- inhoudsopgave ---------- */
+  function buildToc(toc) {
+    const ol = $('#toc-list'); ol.innerHTML = ''; R.tocFlat = [];
+    const walk = (items, depth) => items.forEach(it => {
+      const href = it.href;
+      const sec = R.book.spine.get(href.split('#')[0]);
+      R.tocFlat.push({ label: it.label.trim(), href, path: href.split('#')[0], spine: sec ? sec.index : -1 });
+      ol.append(el('li', {}, el('button', { class: depth === 1 ? 'sub' : depth > 1 ? 'sub2' : '', 'data-href': href, onclick: () => { go(href); $('#toc').hidden = true; hideUi(); } }, it.label.trim())));
+      if (it.subitems && it.subitems.length) walk(it.subitems, depth + 1);
+    });
+    walk(toc, 0);
+    if (R.loc) onRelocated(R.loc);
+  }
+  function chapterFor(href) {
+    if (!R.tocFlat.length || !R.book) return '';
+    const sec = R.book.spine.get(href); const idx = sec ? sec.index : -1;
+    let best = null;
+    for (const t of R.tocFlat) if (t.spine > -1 && t.spine <= idx && (!best || t.spine >= best.spine)) best = t;
+    return best ? best.label : '';
+  }
+  $('#r-open-toc').addEventListener('click', () => {
+    closeSheets(); $('#toc').hidden = false;
+    const cur = chapterFor(R.loc && R.loc.start.href);
+    $$('#toc-list button').forEach(b => { b.classList.toggle('cur', b.textContent === cur); if (b.textContent === cur) b.scrollIntoView({ block: 'center' }); });
+  });
+  $('#toc-close').addEventListener('click', () => ($('#toc').hidden = true));
+
+  /* ---------- schuifbalk ---------- */
+  let sliderDragging = false;
+  const slider = $('#r-slider');
+  slider.addEventListener('input', () => { sliderDragging = true; $('#r-pct').textContent = Math.round(slider.value / 10) + '%'; });
+  slider.addEventListener('change', () => {
+    sliderDragging = false;
+    if (R.locationsReady) go(R.book.locations.cfiFromPercentage(slider.value / 1000));
+  });
+
+  /* ---------- opmaak toepassen ---------- */
+  function readerCss() {
+    const th = THEMES[settings.theme] || THEMES.sepia;
+    const ff = settings.font !== 'orig' ? `font-family: ${FONTS[settings.font]} !important;` : '';
+    return `
+      html, body { background: ${th.bg} !important; color: ${th.fg} !important; }
+      body { font-size: ${settings.fontSize}px !important; -webkit-text-size-adjust: none; }
+      body * { line-height: ${settings.lineHeight} !important; color: inherit !important; background-color: transparent !important; ${ff} }
+      p, li, blockquote, div { text-align: ${settings.align} !important; hyphens: auto; -webkit-hyphens: auto; }
+      h1, h2, h3, h4, h5, h6 { text-align: center; line-height: 1.25 !important; }
+      a, a * { color: ${th.link} !important; }
+      img, svg, image { max-width: 100% !important; ${settings.theme === 'night' || settings.theme === 'black' ? 'opacity:.85;' : ''} }
+    `;
+  }
+  function styleContents(contents) {
+    const doc = contents.document;
+    let st = doc.getElementById('bw-style');
+    if (!st) { st = doc.createElement('style'); st.id = 'bw-style'; doc.head.appendChild(st); }
+    st.textContent = readerCss();
+  }
+  function applyThemeVars() {
+    const th = THEMES[settings.theme] || THEMES.sepia;
+    const r = $('#reader');
+    r.style.setProperty('--r-bg', th.bg); r.style.setProperty('--r-fg', th.fg);
+    r.style.setProperty('--r-margin', settings.margin + 'px');
+    document.querySelector('meta[name=theme-color]').content = th.bg;
+  }
+  function applyLight() {
+    $('#dim').style.opacity = ((100 - settings.brightness) / 100 * 0.92).toFixed(3);
+    $('#warm').style.opacity = (settings.warmth / 100).toFixed(3);
+  }
+  let relayoutTimer;
+  function applyReader(layoutChanged) {
+    applyThemeVars();
+    if (!R.rendition) return;
+    R.rendition.getContents().forEach(styleContents);
+    if (layoutChanged) {
+      clearTimeout(relayoutTimer);
+      relayoutTimer = setTimeout(() => {
+        if (!R.rendition) return;
+        const cfi = R.loc && R.loc.start.cfi;
+        R.rendition.resize();
+        if (cfi) go(cfi);
+      }, 120);
+    }
+  }
+
+  function setSetting(key, val) {
+    settings[key] = val; saveSettings(); syncControls();
+    if (key === 'brightness' || key === 'warmth') return applyLight();
+    if (key === 'keepAwake') return val ? requestWake() : releaseWake();
+    applyReader(['fontSize', 'lineHeight', 'margin', 'font'].includes(key));
+  }
+  function syncControls() {
+    for (const k of ['fontSize', 'lineHeight', 'margin', 'brightness', 'warmth']) { const i = $('#set-' + k); if (i) i.value = settings[k]; }
+    $('#out-fontSize').textContent = settings.fontSize;
+    $('#out-lineHeight').textContent = Number(settings.lineHeight).toFixed(2).replace('.', ',');
+    $('#out-margin').textContent = settings.margin;
+    $('#out-brightness').textContent = settings.brightness + '%';
+    $('#out-warmth').textContent = settings.warmth ? settings.warmth + '%' : 'uit';
+    $('#set-keepAwake').checked = !!settings.keepAwake;
+    $$('[data-setting]').forEach(g => g.querySelectorAll('button').forEach(b => b.classList.toggle('on', String(settings[g.dataset.setting]) === b.dataset.val)));
+  }
+  ['fontSize', 'lineHeight', 'margin', 'brightness', 'warmth'].forEach(k => {
+    const i = $('#set-' + k); if (!i) return;
+    i.addEventListener('input', () => {
+      if (k === 'brightness' || k === 'warmth') return setSetting(k, Number(i.value));
+      settings[k] = Number(i.value); syncControls(); // live tonen, toepassen bij loslaten
+    });
+    i.addEventListener('change', () => setSetting(k, Number(i.value)));
+  });
+  $$('.step').forEach(b => b.addEventListener('click', () => {
+    const k = b.dataset.step, [step, min, max] = STEPS[k];
+    setSetting(k, Math.round(clamp(Number(settings[k]) + step * Number(b.dataset.dir), min, max) * 100) / 100);
+  }));
+  $$('[data-setting] button').forEach(b => b.addEventListener('click', () => setSetting(b.parentElement.dataset.setting, b.dataset.val)));
+  $('#set-keepAwake').addEventListener('change', e => setSetting('keepAwake', e.target.checked));
+
+  /* ---------- balken en panelen ---------- */
+  const uiShown = () => $('#reader').classList.contains('ui');
+  function showUi() { $('#reader').classList.add('ui'); }
+  function hideUi() { $('#reader').classList.remove('ui'); closeSheets(); }
+  function closeSheets() { $('#sheet-format').hidden = true; $('#sheet-light').hidden = true; }
+  function openSheet(id) {
+    const s = $(id), was = !s.hidden; closeSheets(); s.hidden = was; syncControls();
+  }
+  $('#r-open-format').addEventListener('click', () => openSheet('#sheet-format'));
+  $('#r-open-light').addEventListener('click', () => openSheet('#sheet-light'));
+
+  /* ---------- gebaren (tikken, vegen, knijpen, helderheid op linkerrand) ---------- */
+  const gz = $('#gesture');
+  const pts = new Map();
+  let g = null; // huidige gebaar
+  let hudTimer;
+  function hud(svgPath, text) {
+    const h = $('#hud'); h.innerHTML = ''; h.append(icon(svgPath), el('span', {}, text)); h.hidden = false;
+    clearTimeout(hudTimer); hudTimer = setTimeout(() => (h.hidden = true), 900);
+  }
+  const dist = () => { const [a, b] = Array.from(pts.values()); return Math.hypot(a.x - b.x, a.y - b.y); };
+
+  gz.addEventListener('pointerdown', e => {
+    gz.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size === 2) { g = { type: 'pinch', d0: dist(), f0: settings.fontSize, f: settings.fontSize }; return; }
+    if (pts.size === 1) g = { type: 'pending', x0: e.clientX, y0: e.clientY, t0: Date.now(), b0: settings.brightness, edge: e.clientX < Math.max(44, innerWidth * 0.12) };
+  });
+  gz.addEventListener('pointermove', e => {
+    if (!pts.has(e.pointerId) || !g) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (g.type === 'pinch' && pts.size === 2) {
+      g.f = Math.round(clamp(g.f0 * dist() / g.d0, 12, 40));
+      hud(ICONS.text, 'Letters ' + g.f);
+      return;
+    }
+    const dx = e.clientX - g.x0, dy = e.clientY - g.y0;
+    if (g.type === 'pending' && g.edge && Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) g.type = 'bright';
+    if (g.type === 'bright') {
+      const b = Math.round(clamp(g.b0 - dy / (innerHeight * 0.55) * 100, 5, 100));
+      if (b !== settings.brightness) { settings.brightness = b; applyLight(); }
+      hud(ICONS.sun, b + '%');
+    }
+  });
+  function endPointer(e) {
+    if (!pts.has(e.pointerId)) return;
+    pts.delete(e.pointerId);
+    if (!g) return;
+    if (g.type === 'pinch') {
+      if (pts.size === 0) { if (g.f !== settings.fontSize) setSetting('fontSize', g.f); g = null; }
+      return;
+    }
+    if (g.type === 'bright') { saveSettings(); syncControls(); g = null; return; }
+    const dx = e.clientX - g.x0, dy = e.clientY - g.y0, dt = Date.now() - g.t0;
+    g = null;
+    if (!R.rendition) return;
+    if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.2 && dt < 900) {
+      if (uiShown()) hideUi();
+      return dx < 0 ? R.rendition.next() : R.rendition.prev();
+    }
+    if (Math.abs(dx) < 12 && Math.abs(dy) < 12) {
+      if (!$('#toc').hidden) { $('#toc').hidden = true; return; }
+      if (uiShown()) return hideUi();
+      const x = e.clientX / innerWidth;
+      if (x < 0.3) R.rendition.prev();
+      else if (x > 0.7) R.rendition.next();
+      else showUi();
+    }
+  }
+  gz.addEventListener('pointerup', endPointer);
+  gz.addEventListener('pointercancel', e => { pts.delete(e.pointerId); if (!pts.size) g = null; });
+
+  document.addEventListener('keydown', e => {
+    if ($('#reader').hidden || !R.rendition) return;
+    if (['ArrowRight', 'PageDown', ' '].includes(e.key)) { e.preventDefault(); R.rendition.next(); }
+    else if (['ArrowLeft', 'PageUp'].includes(e.key)) { e.preventDefault(); R.rendition.prev(); }
+    else if (e.key === 'Escape') uiShown() ? hideUi() : history.back();
+  });
+
+  /* ---------- scherm aan houden ---------- */
+  async function requestWake() {
+    if (!settings.keepAwake || !('wakeLock' in navigator) || R.wake || $('#reader').hidden) return;
+    try { R.wake = await navigator.wakeLock.request('screen'); R.wake.addEventListener('release', () => (R.wake = null)); } catch {}
+  }
+  function releaseWake() { if (R.wake) { R.wake.release().catch(() => {}); R.wake = null; } }
+
+  /* =====================================================================
+     OPSTARTEN
+     ===================================================================== */
+  window.addEventListener('online', renderLibrary);
+  window.addEventListener('offline', renderLibrary);
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+  if (Drive.clientId() && online()) Drive.loadGis().catch(() => {});
+  syncControls();
+  setTab(currentTab);
+})();
