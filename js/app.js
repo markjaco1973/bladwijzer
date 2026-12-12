@@ -41,7 +41,7 @@
   const online = () => navigator.onLine;
 
   /* ---------- instellingen ---------- */
-  const DEFAULTS = { fontSize: 20, lineHeight: 1.55, margin: 18, font: 'orig', align: 'justify', theme: 'sepia', brightness: 100, warmth: 0, keepAwake: true };
+  const DEFAULTS = { fontSize: 20, lineHeight: 1.55, margin: 18, font: 'orig', align: 'justify', theme: 'sepia', brightness: 100, warmth: 0, keepAwake: true, ttsVoice: '', ttsRate: 1 };
   const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('bw.reader') || '{}'));
   const saveSettings = () => localStorage.setItem('bw.reader', JSON.stringify(settings));
   const THEMES = {
@@ -404,6 +404,7 @@
       if (R.id !== id) return; // intussen gesloten
       const meta = (await Store.getBook(id)) || {};
       R.prevPct = meta.pos && meta.pos.pct;
+      R.ttsCfi = meta.ttsCfi || null;
       const book = ePub(await blob.arrayBuffer());
       R.book = book;
       const rendition = book.renderTo('viewer', { width: '100%', height: '100%', flow: 'paginated', spread: 'none', allowScriptedContent: false });
@@ -441,9 +442,10 @@
   }
 
   function closeReader(fromCode) {
+    tts.reset();
     flushSave();
     if (R.book) { try { R.book.destroy(); } catch {} }
-    Object.assign(R, { book: null, rendition: null, id: null, entry: null, loc: null, locationsReady: false });
+    Object.assign(R, { book: null, rendition: null, id: null, entry: null, loc: null, locationsReady: false, ttsCfi: null });
     $('#viewer').innerHTML = '';
     closeSheets(); $('#toc').hidden = true;
     $('#reader').hidden = true; $('#library').hidden = false;
@@ -479,6 +481,7 @@
     $('#r-slider').disabled = pct == null;
     if (pct != null && !sliderDragging) $('#r-slider').value = Math.round(pct * 1000);
     queueSave({ cfi: start.cfi, pct: pct != null ? pct : R.prevPct || 0, chapter });
+    tts.refresh();
   }
   function queueSave(pos) {
     R.pendingPos = pos;
@@ -497,6 +500,7 @@
   const inAndroidApp = sessionStorage.getItem('bw.android') === '1';
 
   async function quitApp() {
+    tts.stop({ silent: true });
     await flushSave();            // leespositie eerst veilig opslaan
     releaseWake();
     // de Android-app vangt deze link op en sluit zichzelf af
@@ -516,7 +520,7 @@
       const href = it.href;
       const sec = R.book.spine.get(href.split('#')[0]);
       R.tocFlat.push({ label: it.label.trim(), href, path: href.split('#')[0], spine: sec ? sec.index : -1 });
-      ol.append(el('li', {}, el('button', { class: depth === 1 ? 'sub' : depth > 1 ? 'sub2' : '', 'data-href': href, onclick: () => { go(href); $('#toc').hidden = true; hideUi(); } }, it.label.trim())));
+      ol.append(el('li', {}, el('button', { class: depth === 1 ? 'sub' : depth > 1 ? 'sub2' : '', 'data-href': href, onclick: () => { tts.userNav(); go(href); $('#toc').hidden = true; hideUi(); } }, it.label.trim())));
       if (it.subitems && it.subitems.length) walk(it.subitems, depth + 1);
     });
     walk(toc, 0);
@@ -542,6 +546,7 @@
   slider.addEventListener('input', () => { sliderDragging = true; $('#r-pct').textContent = fmtPct(slider.value / 1000); });
   slider.addEventListener('change', () => {
     sliderDragging = false;
+    tts.userNav();
     if (R.locationsReady) go(R.book.locations.cfiFromPercentage(slider.value / 1000));
   });
 
@@ -556,6 +561,7 @@
       p, li, blockquote, div { text-align: ${settings.align} !important; hyphens: auto; -webkit-hyphens: auto; }
       h1, h2, h3, h4, h5, h6 { text-align: center; line-height: 1.25 !important; }
       a, a * { color: ${th.link} !important; }
+      ::highlight(bw-tts) { background-color: ${settings.theme === 'night' || settings.theme === 'black' ? 'rgba(240,194,123,.30)' : 'rgba(240,170,40,.38)'}; color: inherit; }
       img, svg, image { max-width: 100% !important; ${settings.theme === 'night' || settings.theme === 'black' ? 'opacity:.85;' : ''} }
     `;
   }
@@ -627,12 +633,28 @@
   const uiShown = () => $('#reader').classList.contains('ui');
   function showUi() { $('#reader').classList.add('ui'); }
   function hideUi() { $('#reader').classList.remove('ui'); closeSheets(); }
-  function closeSheets() { $('#sheet-format').hidden = true; $('#sheet-light').hidden = true; }
+  function closeSheets() { $('#sheet-format').hidden = true; $('#sheet-light').hidden = true; $('#sheet-tts').hidden = true; }
   function openSheet(id) {
     const s = $(id), was = !s.hidden; closeSheets(); s.hidden = was; syncControls();
   }
   $('#r-open-format').addEventListener('click', () => openSheet('#sheet-format'));
   $('#r-open-light').addEventListener('click', () => openSheet('#sheet-light'));
+  $('#r-tts').addEventListener('click', () => { hideUi(); tts.toggle(); });
+
+  /* ---------- voorlezen ---------- */
+  const tts = BwTts({
+    book: () => R.book,
+    rendition: () => R.rendition,
+    loc: () => R.loc,
+    title: () => $('#r-title').textContent,
+    author: () => $('#r-author').textContent,
+    goTo: cfi => go(cfi),
+    getTtsCfi: () => R.ttsCfi,
+    saveTtsCfi: cfi => { R.ttsCfi = cfi; if (R.id) Store.updateBook(R.id, { ttsCfi: cfi }).catch(() => {}); },
+    settings, saveSettings, toast,
+    openSheet: id => { showUi(); openSheet(id); },
+    onLayout: () => applyReader(true),   // ruimte voor de spelerbalk
+  });
 
   /* ---------- gebaren (tikken, vegen, knijpen, helderheid op linkerrand) ---------- */
   const gz = $('#gesture');
@@ -681,14 +703,15 @@
     if (!R.rendition) return;
     if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.2 && dt < 900) {
       if (uiShown()) hideUi();
+      tts.userNav();
       return dx < 0 ? R.rendition.next() : R.rendition.prev();
     }
     if (Math.abs(dx) < 12 && Math.abs(dy) < 12) {
       if (!$('#toc').hidden) { $('#toc').hidden = true; return; }
       if (uiShown()) return hideUi();
       const x = e.clientX / innerWidth;
-      if (x < 0.3) R.rendition.prev();
-      else if (x > 0.7) R.rendition.next();
+      if (x < 0.3) { tts.userNav(); R.rendition.prev(); }
+      else if (x > 0.7) { tts.userNav(); R.rendition.next(); }
       else showUi();
     }
   }
@@ -697,8 +720,8 @@
 
   document.addEventListener('keydown', e => {
     if ($('#reader').hidden || !R.rendition) return;
-    if (['ArrowRight', 'PageDown', ' '].includes(e.key)) { e.preventDefault(); R.rendition.next(); }
-    else if (['ArrowLeft', 'PageUp'].includes(e.key)) { e.preventDefault(); R.rendition.prev(); }
+    if (['ArrowRight', 'PageDown', ' '].includes(e.key)) { e.preventDefault(); tts.userNav(); R.rendition.next(); }
+    else if (['ArrowLeft', 'PageUp'].includes(e.key)) { e.preventDefault(); tts.userNav(); R.rendition.prev(); }
     else if (e.key === 'Escape') uiShown() ? hideUi() : history.back();
   });
 

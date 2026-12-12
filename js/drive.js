@@ -1,6 +1,7 @@
 /* Koppeling met Google Drive (alleen-lezen). */
 const Drive = (() => {
-  const SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+  /* 'email' is nodig voor voorlezen: de voorleesserver controleert wie er inlogt. */
+  const SCOPE = 'https://www.googleapis.com/auth/drive.readonly email';
   const FOLDER = 'application/vnd.google-apps.folder';
   let gisPromise = null;
 
@@ -28,6 +29,14 @@ const Drive = (() => {
       return t && t.exp > Date.now() + 60000 ? t.access : null;
     } catch { return null; }
   }
+  /* Bevat het huidige token ook het e-mailadres (nodig voor voorlezen)? */
+  function hasEmail() {
+    try { return /email/.test((JSON.parse(localStorage.getItem('bw.token') || 'null') || {}).scope || ''); } catch { return false; }
+  }
+  /* Hoe lang is het token nog geldig (ms)? */
+  function tokenLeft() {
+    try { const t = JSON.parse(localStorage.getItem('bw.token') || 'null'); return t ? t.exp - Date.now() : 0; } catch { return 0; }
+  }
   const wasConnected = () => localStorage.getItem('bw.connected') === '1';
   const gisReady = () => !!(window.google && google.accounts && google.accounts.oauth2);
 
@@ -42,7 +51,7 @@ const Drive = (() => {
         prompt: wasConnected() ? '' : 'consent',
         callback: r => {
           if (r.error) return reject(new Error(r.error_description || r.error));
-          localStorage.setItem('bw.token', JSON.stringify({ access: r.access_token, exp: Date.now() + r.expires_in * 1000 }));
+          localStorage.setItem('bw.token', JSON.stringify({ access: r.access_token, exp: Date.now() + r.expires_in * 1000, scope: r.scope || '' }));
           localStorage.setItem('bw.connected', '1');
           resolve(r.access_token);
         },
@@ -121,5 +130,5 @@ const Drive = (() => {
     return m ? m[1] : null;
   }
 
-  return { clientId, loadGis, gisReady, token, wasConnected, connect, disconnect, list, folderName, download, folderIdFromLink };
+  return { clientId, loadGis, gisReady, token, hasEmail, tokenLeft, wasConnected, connect, disconnect, list, folderName, download, folderIdFromLink };
 })();
