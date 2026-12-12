@@ -486,9 +486,21 @@
   }
   function flushSave() {
     clearTimeout(R.saveTimer);
-    if (R.pendingPos && R.id) Store.updateBook(R.id, { pos: R.pendingPos, lastRead: Date.now() });
+    const p = R.pendingPos && R.id ? Store.updateBook(R.id, { pos: R.pendingPos, lastRead: Date.now() }) : Promise.resolve();
     R.pendingPos = null;
+    return p.catch(() => {});
   }
+
+  /* ---------- app afsluiten ---------- */
+  async function quitApp() {
+    await flushSave();            // leespositie eerst veilig opslaan
+    releaseWake();
+    window.close();               // werkt in de geïnstalleerde app
+    setTimeout(() => {            // nog open? (bijv. in een gewoon browsertabblad)
+      toast('Afsluiten lukt hier niet. Je leespositie is wel opgeslagen.', 4000);
+    }, 400);
+  }
+  $$('.quit-btn').forEach(b => b.addEventListener('click', quitApp));
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) flushSave(); else if (!$('#reader').hidden) requestWake();
   });

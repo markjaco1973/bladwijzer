@@ -57,6 +57,7 @@ button { font: inherit; color: inherit; }
 /* ============ Bibliotheek ============ */
 #library { max-width: 900px; margin: 0 auto; padding: calc(var(--safe-top) + 8px) 16px calc(var(--safe-bottom) + 32px); }
 .lib-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 0 10px; }
+.head-actions { display: flex; gap: 2px; }
 .brand { display: flex; align-items: center; gap: 10px; }
 .brand h1 { font: 700 26px/1 "Noto Serif", Georgia, serif; margin: 0; letter-spacing: .2px; }
 .brand-mark { width: 26px; height: 26px; fill: var(--accent); }
