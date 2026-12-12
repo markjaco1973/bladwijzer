@@ -180,7 +180,7 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .r-title span { font-size: 12.5px; opacity: .7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .r-progress { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; align-items: center; }
 .r-chapter { grid-column: 1 / -1; font-size: 13px; opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.r-pct { font-size: 13px; font-variant-numeric: tabular-nums; min-width: 40px; text-align: right; }
+.r-pct { font-size: 13px; font-variant-numeric: tabular-nums; min-width: 48px; text-align: right; }
 .r-actions { display: flex; justify-content: space-around; margin-top: 8px; }
 .r-actions button { border: 0; background: none; color: inherit; display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 12px; padding: 6px 14px; border-radius: 12px; cursor: pointer; }
 .r-actions button:active { background: rgba(255,255,255,.1); }

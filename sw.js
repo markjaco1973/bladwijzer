@@ -1,6 +1,6 @@
 /* Service worker: houdt de app zelf op de telefoon, zodat hij ook offline opent.
    Boeken zelf staan in IndexedDB, niet hier. */
-const CACHE = 'bladwijzer-v2';
+const CACHE = 'bladwijzer-v3';
 const ASSETS = [
   './', 'index.html', 'css/app.css',
   'js/config.js', 'js/store.js', 'js/drive.js', 'js/app.js',

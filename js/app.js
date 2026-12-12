@@ -35,6 +35,8 @@
   const fmtSize = b => b > 1048576 ? (b / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.round(b / 1024)) + ' kB';
   const cleanName = n => String(n || '').replace(/\.epub$/i, '').replace(/[_]+/g, ' ').trim();
   const hash = s => { let h = 0; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) | 0; return Math.abs(h); };
+  /* 0,782 -> '78,2%' (naar beneden afgerond, zodat 100% pas aan het eind staat) */
+  const fmtPct = p => (Math.floor((p || 0) * 1000) / 10).toFixed(1).replace('.', ',') + '%';
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   const online = () => navigator.onLine;
 
@@ -91,7 +93,7 @@
         el('div', { class: 't' }, title),
         pbar(b.pos && b.pos.pct),
         el('div', { style: 'font-size:12.5px;opacity:.75;margin-top:6px' },
-          (b.pos && b.pos.pct ? Math.round(b.pos.pct * 100) + '% gelezen' : 'Net begonnen') + (b.pos && b.pos.chapter ? ' · ' + b.pos.chapter : ''))
+          (b.pos && b.pos.pct ? fmtPct(b.pos.pct) + ' gelezen' : 'Net begonnen') + (b.pos && b.pos.chapter ? ' · ' + b.pos.chapter : ''))
       )));
   }
 
@@ -107,7 +109,7 @@
     else act = el('button', { class: 'icon-btn act', 'aria-label': 'Download naar telefoon', disabled: !online() || null, onclick: e => { e.stopPropagation(); downloadBook(entry); } }, icon(ICONS.cloudDown));
 
     const metaLine = [];
-    if (meta && meta.pos && meta.pos.pct) metaLine.push(pbar(meta.pos.pct), el('span', {}, Math.round(meta.pos.pct * 100) + '%'));
+    if (meta && meta.pos && meta.pos.pct) metaLine.push(pbar(meta.pos.pct), el('span', {}, fmtPct(meta.pos.pct)));
     if (onDevice) metaLine.push(el('span', { class: 'badge' }, icon(ICONS.phone), 'op telefoon'));
     else if (entry.size) metaLine.push(el('span', {}, fmtSize(entry.size)));
 
@@ -425,11 +427,11 @@
       book.loaded.navigation.then(nav => buildToc(nav.toc));
 
       // paginalocaties voor percentage en schuifbalk
-      const cached = await Store.get('loc:' + id);
+      const cached = await Store.get('loc2:' + id);
       await book.ready;
       if (R.book !== book) return;
       if (cached) book.locations.load(cached);
-      else { await book.locations.generate(1200); if (R.book !== book) return; Store.set('loc:' + id, book.locations.save()); }
+      else { await book.locations.generate(400); if (R.book !== book) return; Store.set('loc2:' + id, book.locations.save()); }
       R.locationsReady = true;
       if (R.loc) onRelocated(R.loc);
     } catch (e) {
@@ -471,9 +473,9 @@
     if (R.locationsReady && R.book) pct = R.book.locations.percentageFromCfi(start.cfi);
     const pg = start.displayed ? `${start.displayed.page}/${start.displayed.total}` : '';
     $('#st-chapter').textContent = chapter;
-    $('#st-progress').textContent = [pg, pct != null ? Math.round(pct * 100) + '%' : ''].filter(Boolean).join('  ·  ');
+    $('#st-progress').textContent = [pg, pct != null ? fmtPct(pct) : ''].filter(Boolean).join('  ·  ');
     $('#r-chapter').textContent = chapter;
-    $('#r-pct').textContent = pct != null ? Math.round(pct * 100) + '%' : '…';
+    $('#r-pct').textContent = pct != null ? fmtPct(pct) : '…';
     $('#r-slider').disabled = pct == null;
     if (pct != null && !sliderDragging) $('#r-slider').value = Math.round(pct * 1000);
     queueSave({ cfi: start.cfi, pct: pct != null ? pct : R.prevPct || 0, chapter });
@@ -522,7 +524,7 @@
   /* ---------- schuifbalk ---------- */
   let sliderDragging = false;
   const slider = $('#r-slider');
-  slider.addEventListener('input', () => { sliderDragging = true; $('#r-pct').textContent = Math.round(slider.value / 10) + '%'; });
+  slider.addEventListener('input', () => { sliderDragging = true; $('#r-pct').textContent = fmtPct(slider.value / 1000); });
   slider.addEventListener('change', () => {
     sliderDragging = false;
     if (R.locationsReady) go(R.book.locations.cfiFromPercentage(slider.value / 1000));
