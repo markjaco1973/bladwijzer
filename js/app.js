@@ -492,15 +492,18 @@
   }
 
   /* ---------- app afsluiten ---------- */
+  // Draait de web-app binnen de Android-app? (die start met ?bron=android)
+  if (new URLSearchParams(location.search).get('bron') === 'android') sessionStorage.setItem('bw.android', '1');
+  const inAndroidApp = sessionStorage.getItem('bw.android') === '1';
+
   async function quitApp() {
     await flushSave();            // leespositie eerst veilig opslaan
     releaseWake();
-    window.close();               // werkt in de geïnstalleerde app
-    setTimeout(() => {            // nog open? (bijv. in een gewoon browsertabblad)
-      toast('Afsluiten lukt hier niet. Je leespositie is wel opgeslagen.', 4000);
-    }, 400);
+    // de Android-app vangt deze link op en sluit zichzelf af
+    location.href = 'intent://close#Intent;scheme=bladwijzer;package=nl.twcinterim.bladwijzer;end';
   }
-  $$('.quit-btn').forEach(b => b.addEventListener('click', quitApp));
+  // Alleen in de Android-app kan de app zichzelf sluiten; elders de knop verbergen
+  $$('.quit-btn').forEach(b => { b.hidden = !inAndroidApp; b.addEventListener('click', quitApp); });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) flushSave(); else if (!$('#reader').hidden) requestWake();
   });
