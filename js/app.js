@@ -700,7 +700,21 @@
   window.addEventListener('online', renderLibrary);
   window.addEventListener('offline', renderLibrary);
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+      .then(reg => {
+        reg.update().catch(() => {});
+        // ook bij terugkeren naar de app (zonder volledig afsluiten) op updates controleren
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+      })
+      .catch(() => {});
+    // nieuwe versie actief geworden: één keer herladen, maar nooit midden in een boek
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloaded) return;
+      if (!$('#reader').hidden) { toast('Nieuwe versie klaar — wordt geladen als je het boek sluit'); return; }
+      reloaded = true; location.reload();
+    });
   }
   if (Drive.clientId() && online()) Drive.loadGis().catch(() => {});
   syncControls();
