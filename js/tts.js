@@ -273,6 +273,10 @@ window.BwTts = function (ctx) {
     let range = null;
     try { range = rend && rend.getRange(cfi); } catch {}
     if (!range) return null;
+    // een punt (zoals een opgeslagen leespositie): één letter nemen, anders heeft hij geen afmetingen
+    if (range.collapsed && range.startContainer.nodeType === 3 && range.startOffset < range.startContainer.nodeValue.length) {
+      range = range.cloneRange(); range.setEnd(range.startContainer, range.startOffset + 1);
+    }
     const win = range.startContainer.ownerDocument.defaultView, frame = win && win.frameElement;
     if (!frame) return null;
     const fr = frame.getBoundingClientRect(), vr = ctx.viewport().getBoundingClientRect();
@@ -637,6 +641,7 @@ window.BwTts = function (ctx) {
     toggle, play, pause, stop, userNav, openSettings,
     refresh: () => { if (S.active || S.mark) highlight(); },
     reveal,
+    where: visibility,
     /* Waar de lezer na herschikken moet staan: de voorgelezen zin, als de lezer niet zelf verder ging. */
     anchor: () => (S.active && S.cur && !S.userMoved ? S.cur.cfi : S.mark),
     reset: () => { stop({ silent: true }); S.mark = null; sections.clear(); jobs.clear(); S.needAuth = false; update(); },

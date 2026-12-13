@@ -71,7 +71,21 @@
   }
   const pbar = pct => el('div', { class: 'pbar' }, el('i', { style: `width:${Math.round((pct || 0) * 100)}%` }));
 
+  const posKey = id => 'bw.pos.' + id;
+  /* Posities die nog niet in de database stonden (app plotseling afgesloten) alsnog overnemen. */
+  async function syncPositions() {
+    for (const k of Object.keys(localStorage)) {
+      if (!k.startsWith('bw.pos.')) continue;
+      const id = k.slice(7), quick = JSON.parse(localStorage.getItem(k) || 'null');
+      if (!quick || !quick.cfi) continue;
+      const b = await Store.getBook(id).catch(() => null);
+      if (b && b.deleted) { localStorage.removeItem(k); continue; }
+      if (b && (!b.pos || !b.pos.t || quick.t > b.pos.t)) await Store.updateBook(id, { pos: quick, lastRead: Math.max(b.lastRead || 0, quick.t) }).catch(() => {});
+    }
+  }
+
   async function renderLibrary() {
+    if (!renderLibrary.synced) { renderLibrary.synced = true; await syncPositions(); }
     deviceIds = new Set(await Store.fileIds());
     $('#offline-banner').hidden = online();
     await renderContinue();
@@ -262,7 +276,7 @@
     const add = (label, fn, cls) => acts.append(el('button', { class: cls, onclick: () => { d.close(); fn(); } }, label));
     add('Lezen', () => tapBook({ ...entry, ...(meta || {}) }));
     if (!deviceIds.has(entry.id) && (entry.source || (meta && meta.source)) === 'drive') add('Downloaden naar telefoon', () => downloadBook(entry));
-    if (meta && meta.pos) add('Leespositie wissen (opnieuw beginnen)', async () => { await Store.updateBook(entry.id, { pos: null, lastRead: null }); renderLibrary(); });
+    if (meta && meta.pos) add('Leespositie wissen (opnieuw beginnen)', async () => { localStorage.removeItem(posKey(entry.id)); await Store.updateBook(entry.id, { pos: null, lastRead: null }); renderLibrary(); });
     if (deviceIds.has(entry.id)) add('Verwijderen van telefoon', () => removeFromDevice({ ...entry, source: (meta && meta.source) || entry.source }), 'danger');
     add('Annuleren', () => {});
     d.showModal();
@@ -403,13 +417,22 @@
       }
       if (R.id !== id) return; // intussen gesloten
       const meta = (await Store.getBook(id)) || {};
+      const quick = JSON.parse(localStorage.getItem(posKey(id)) || 'null');
+      if (quick && quick.cfi && (!meta.pos || !meta.pos.t || quick.t > meta.pos.t)) meta.pos = quick;
       R.prevPct = meta.pos && meta.pos.pct;
       R.ttsCfi = meta.ttsCfi || null;
       const book = ePub(await blob.arrayBuffer());
       R.book = book;
       const rendition = makeRendition();
 
-      await rendition.display(meta.pos && meta.pos.cfi ? meta.pos.cfi : undefined).catch(() => rendition.display());
+      const saved = meta.pos && meta.pos.cfi;
+      R.restoring = true;   // tijdens terugzetten niets opslaan (tussenstappen zijn niet de echte plek)
+      await rendition.display(saved || undefined).catch(() => rendition.display());
+      // epub.js rekent de pagina uit vóór onze opmaak (lettergrootte) is toegepast en komt dan
+      // soms pagina's te vroeg uit: controleren waar de opgeslagen plek echt staat en daarheen springen
+      if (saved && R.rendition === rendition) { await tts.reveal(saved); await new Promise(r => setTimeout(r, 300)); if (R.rendition === rendition) await tts.reveal(saved); }
+      R.restoring = false;
+      if (saved && scrollMode()) pinScroll(saved);
       $('#r-loading').hidden = true;
 
       // metadata, inhoud, omslag
@@ -434,6 +457,7 @@
       if (R.loc) onRelocated(R.loc);
     } catch (e) {
       console.error(e);
+      R.restoring = false;
       if (R.id === id) { toast('Kon dit boek niet openen: ' + (e.message || e)); closeReader(true); }
     }
   }
@@ -479,6 +503,21 @@
     }
     return null;
   }
+  /* Scrollweergave: epub.js laadt na het springen nog stukken tekst bij (ook erboven), waardoor de
+     tekst kan verschuiven. Daarom de plek een paar seconden bovenaan vasthouden, tot je zelf scrolt. */
+  let pinTimer = null;
+  function stopPin() { clearInterval(pinTimer); pinTimer = null; }
+  function pinScroll(cfi, ms = 3500) {
+    stopPin();
+    if (!cfi || !scrollMode()) return;
+    const end = Date.now() + ms;
+    const tick = () => {
+      if (Date.now() > end || !scrollMode() || !R.rendition) return stopPin();
+      const v = tts.where(cfi), c = scroller();
+      if (v && c && Math.abs(v.top) > 6) c.scrollTop += v.top;
+    };
+    tick(); pinTimer = setInterval(tick, 150);
+  }
   function scroller() { const m = R.rendition && R.rendition.manager; return m && m.container; }
   async function switchFlow() {
     if (!R.book || !R.rendition) return;
@@ -489,14 +528,15 @@
     makeRendition();
     await go(target);
     if (anchor && (ttsAnchor || !scrollMode())) await tts.reveal(anchor);
+    else if (anchor) pinScroll(anchor);
     hud(ICONS.text, scrollMode() ? 'Scrollen' : 'Bladeren');
   }
 
   function closeReader(fromCode) {
-    tts.reset();
+    tts.reset(); stopPin();
     flushSave();
     if (R.book) { try { R.book.destroy(); } catch {} }
-    Object.assign(R, { book: null, rendition: null, id: null, entry: null, loc: null, locationsReady: false, ttsCfi: null });
+    Object.assign(R, { book: null, rendition: null, id: null, entry: null, loc: null, locationsReady: false, ttsCfi: null, restoring: false });
     $('#viewer').innerHTML = '';
     closeSheets(); $('#toc').hidden = true;
     $('#reader').hidden = true; $('#library').hidden = false;
@@ -531,10 +571,15 @@
     $('#r-pct').textContent = pct != null ? fmtPct(pct) : '…';
     $('#r-slider').disabled = pct == null;
     if (pct != null && !sliderDragging) $('#r-slider').value = Math.round(pct * 1000);
-    queueSave({ cfi: start.cfi, pct: pct != null ? pct : R.prevPct || 0, chapter });
+    // opslaan: het eerste woord dat echt op het scherm staat (het beginpunt van epub.js is niet altijd precies)
+    if (!R.restoring) queueSave({ cfi: firstVisibleCfi() || start.cfi, pct: pct != null ? pct : R.prevPct || 0, chapter });
     tts.refresh();
   }
+  /* Leespositie: meteen (synchroon) in localStorage, zodat hij een plotseling afsluiten overleeft;
+     de database volgt kort daarna. Bij openen telt de nieuwste van de twee. */
   function queueSave(pos) {
+    pos.t = Date.now();
+    try { localStorage.setItem(posKey(R.id), JSON.stringify(pos)); } catch {}
     R.pendingPos = pos;
     clearTimeout(R.saveTimer); R.saveTimer = setTimeout(flushSave, 700);
   }
@@ -650,6 +695,7 @@
         R.rendition.resize(undefined, undefined, cfi || undefined);
         if (cfi) await go(cfi);
         if (anchor && (ttsAnchor || !scrollMode())) tts.reveal(anchor);
+        else if (anchor) pinScroll(anchor);
       }, 120);
     }
   }
@@ -758,7 +804,7 @@
   }
 
   gz.addEventListener('pointerdown', e => {
-    stopFling();
+    stopFling(); stopPin();
     try { gz.setPointerCapture(e.pointerId); } catch {}
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pts.size === 2) { g = { type: 'pinch', d0: dist(), f0: settings.fontSize, f: settings.fontSize }; return; }
@@ -833,7 +879,7 @@
   gz.addEventListener('wheel', e => {
     if (!R.rendition) return;
     e.preventDefault();
-    if (scrollMode()) { const c = scroller(); if (c) { stopFling(); tts.userNav(); c.scrollTop += e.deltaY; } return; }
+    if (scrollMode()) { const c = scroller(); if (c) { stopFling(); stopPin(); tts.userNav(); c.scrollTop += e.deltaY; } return; }
     if (Math.abs(e.deltaY) < 20 || wheelLock) return;
     wheelLock = true; setTimeout(() => (wheelLock = false), 350);
     tts.userNav(); e.deltaY > 0 ? R.rendition.next() : R.rendition.prev();

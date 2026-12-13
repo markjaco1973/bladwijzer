@@ -32,10 +32,14 @@ const Store = (() => {
     getBook: id => run('books', 'readonly', s => s.get(id)),
     allBooks: () => run('books', 'readonly', s => s.getAll()),
     putBook: b => run('books', 'readwrite', s => s.put(b)),
+    /* Lezen en schrijven in één transactie, zodat gelijktijdige updates
+       (leespositie, voorleesplek, omslag) elkaar niet overschrijven. */
     async updateBook(id, patch) {
-      const cur = (await this.getBook(id)) || { id };
-      const next = Object.assign(cur, patch);
-      await this.putBook(next);
+      let next;
+      await run('books', 'readwrite', s => {
+        const req = s.get(id);
+        req.onsuccess = () => { next = Object.assign(req.result || { id }, patch); s.put(next); };
+      });
       return next;
     },
     getFile: id => run('files', 'readonly', s => s.get(id)),
