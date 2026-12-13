@@ -21,7 +21,9 @@ window.BwTts = function (ctx) {
 
   const audio = new Audio();
   audio.preload = 'auto';
-  const S = { active: false, playing: false, loading: false, ptr: null, cur: null, gen: 0, needAuth: false, switching: false, turnAt: null };
+  const S = { active: false, playing: false, loading: false, ptr: null, cur: null, gen: 0, needAuth: false, switching: false, turnAt: null,
+    userMoved: false,   // de lezer heeft zelf gebladerd/gescrold sinds de laatste voorgelezen zin
+    mark: null };       // na stoppen: CFI van de laatst voorgelezen zin (blijft gemarkeerd)
   const sections = new Map();   // spine-index -> Promise<zin[]>
   const jobs = new Map();       // audio-sleutel -> Promise<Blob>
   let curUrl = null, puts = 0, hlWin = null, hlAnno = null, sampleAudio = null;
@@ -250,15 +252,16 @@ window.BwTts = function (ctx) {
   function highlight() {
     clearHighlight();
     const rend = ctx.rendition();
-    if (!S.active || !S.cur || !rend) return;
+    const cfi = S.active && S.cur ? S.cur.cfi : S.mark;
+    if (!cfi || !rend) return;
     let range = null;
-    try { range = rend.getRange(S.cur.cfi); } catch {}
+    try { range = rend.getRange(cfi); } catch {}
     if (!range) return;
     const win = range.startContainer.ownerDocument.defaultView;
     if (win && win.CSS && win.CSS.highlights && win.Highlight) {
       win.CSS.highlights.set('bw-tts', new win.Highlight(range)); hlWin = win;
     } else {
-      try { rend.annotations.highlight(S.cur.cfi, {}, null, 'bw-tts-hl'); hlAnno = S.cur.cfi; } catch {}
+      try { rend.annotations.highlight(cfi, {}, null, 'bw-tts-hl'); hlAnno = cfi; } catch {}
     }
   }
   /* Waar staat deze zin echt op het scherm? Kijkt naar de getekende regels,
@@ -275,29 +278,67 @@ window.BwTts = function (ctx) {
     const fr = frame.getBoundingClientRect(), vr = ctx.viewport().getBoundingClientRect();
     const rects = Array.from(range.getClientRects()).filter(r => r.width > 1 && r.height > 1);
     if (!rects.length) return null;
-    const inView = r => { const x = fr.left + r.left + 1; return x >= vr.left - 6 && x < vr.right; };
+    // werkt voor bladeren (pagina's naast elkaar) en scrollen (onder elkaar)
+    const inView = r => {
+      const x = fr.left + r.left + 1, top = fr.top + r.top, bot = fr.top + r.bottom;
+      return x >= vr.left - 6 && x < vr.right && top >= vr.top - 6 && bot <= vr.bottom + 6;
+    };
+    const f = rects[0], fx = fr.left + f.left + 1, fy = fr.top + f.top;
     let vis = 0, total = 0, seen = false, after = false;
     for (const r of rects) {
       total += r.width;
       if (inView(r)) { vis += r.width; seen = true; } else if (seen) after = true;
     }
-    return { first: inView(rects[0]), frac: total ? vis / total : 1, continues: after };
+    return {
+      first: inView(f), frac: total ? vis / total : 1, continues: after,
+      before: fx < vr.left - 6 || fy < vr.top - 6,            // zin begint vóór het scherm
+      all: rects.every(inView),                                // hele zin in beeld
+      top: fy - vr.top, height: vr.height,                     // voor scrollen
+      left: fx - vr.left,                                      // voor bladeren: hoeveel pagina's verderop
+    };
   }
-  const isVisible = cfi => { const v = visibility(cfi); return !!(v && v.first); };
+  const isVisible = cfi => { const v = visibility(cfi); return !!(v && (ctx.scrollMode() ? v.all : v.first)); };
 
-  async function showSentence(s) {
-    S.cur = s; S.turnAt = null;
+  /* Zorg dat deze zin echt op het scherm staat (na springen, herschikken of wisselen van weergave). */
+  async function reveal(cfi) {
+    if (!cfi || !ctx.rendition()) return;
+    const g0 = S.gen, live = () => g0 === S.gen;   // afbreken als er intussen iets anders gebeurt
+    let v = visibility(cfi);
+    if (!v) { await Promise.race([ctx.goTo(cfi), wait(2000)]); if (!live()) return; v = visibility(cfi); }
+    if (ctx.scrollMode()) {
+      // zin op ongeveer een vijfde van boven zetten, als hij niet helemaal in beeld is
+      if (v && !v.all) ctx.scrollBy(v.top - v.height * 0.2);
+    } else {
+      // epub.js komt soms een of meer pagina's te vroeg of te laat uit:
+      // uitrekenen op welke pagina de zin staat en daar in één keer heen springen
+      for (let i = 0; i < 3 && v && !v.first && live(); i++) {
+        const w = ctx.pageWidth();
+        let n = w ? Math.floor((v.left + 6) / w) : 0;
+        if (!n) n = v.before ? -1 : 1;
+        await Promise.race([ctx.turn(n), wait(1500)]);
+        v = visibility(cfi);
+      }
+    }
+    if (live()) highlight();
+  }
+
+  async function showSentence(s, gen) {
+    S.cur = s; S.turnAt = null; S.userMoved = false; S.mark = null;
     if (!isVisible(s.cfi)) {
-      const p = ctx.goTo(s.cfi);
-      // met het scherm uit tekent de browser niet; dan niet wachten (bijwerken gebeurt bij terugkomen)
-      if (!document.hidden) {
-        await Promise.race([p, wait(2000)]);
-        // epub.js komt soms een pagina te vroeg uit: doorbladeren tot de zin in beeld is
-        for (let i = 0; i < 3 && !isVisible(s.cfi) && visibility(s.cfi); i++) await Promise.race([ctx.next(), wait(1500)]);
+      if (ctx.scrollMode() && !document.hidden) await reveal(s.cfi);
+      else {
+        const p = ctx.goTo(s.cfi);
+        // met het scherm uit tekent de browser niet; dan niet wachten (bijwerken gebeurt bij terugkomen)
+        if (!document.hidden) {
+          await Promise.race([p, wait(2000)]);
+          // epub.js komt soms een pagina te vroeg uit: naar de juiste pagina springen
+          if (gen === S.gen && !isVisible(s.cfi)) await reveal(s.cfi);
+        }
       }
     }
     // loopt de zin door op de volgende pagina? Dan halverwege omslaan
-    const v = !document.hidden && visibility(s.cfi);
+    if (gen !== S.gen) return;
+    const v = !document.hidden && !ctx.scrollMode() && visibility(s.cfi);
     if (v && v.first && v.continues && v.frac > 0.05 && v.frac < 0.98) S.turnAt = v.frac;
     highlight();
   }
@@ -310,7 +351,7 @@ window.BwTts = function (ctx) {
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && S.active && S.cur) {
-      if (!isVisible(S.cur.cfi)) Promise.resolve(ctx.goTo(S.cur.cfi)).then(highlight);
+      if (!isVisible(S.cur.cfi) && !S.userMoved) reveal(S.cur.cfi);
       else highlight();
     }
   });
@@ -326,7 +367,7 @@ window.BwTts = function (ctx) {
     if (gen !== S.gen) return;
     if (!s) return finish();
     ctx.saveTtsCfi(s.cfi);
-    await showSentence(s);
+    await showSentence(s, gen);
     if (gen !== S.gen) return;
     S.loading = true; update();
     let blob;
@@ -430,14 +471,18 @@ window.BwTts = function (ctx) {
   }
   function toggle() { S.playing ? pause() : play(); }
 
+  /* Stoppen. Heeft de lezer niet zelf verder gebladerd, dan blijft de laatst
+     voorgelezen zin in beeld en gemarkeerd, tot je zelf bladert of scrolt.
+     (Het verplaatsen gebeurt in één keer bij het herschikken van de lezer, zie anchor().) */
   function stop({ keepPage = false, silent = false } = {}) {
     S.gen++;
     S.switching = true; audio.pause(); audio.removeAttribute('src'); audio.load(); S.switching = false;
-    const cur = S.cur;
-    Object.assign(S, { active: false, playing: false, loading: false, ptr: null, cur: null, turnAt: null });
+    const cur = S.cur, moved = S.userMoved;
+    Object.assign(S, { active: false, playing: false, loading: false, ptr: null, cur: null, turnAt: null, userMoved: false });
+    S.mark = cur && !moved && !silent && !keepPage ? cur.cfi : null;
     clearHighlight();
     if (!silent) update();
-    if (cur && !keepPage && !silent && !isVisible(cur.cfi)) ctx.goTo(cur.cfi);
+    if (S.mark) highlight();
   }
 
   async function skip(dir) {
@@ -453,7 +498,9 @@ window.BwTts = function (ctx) {
 
   /* De lezer bladert zelf: voorlezen pauzeren (positie blijft bewaard). */
   function userNav() {
-    if (S.playing) { pause(); ctx.toast('Voorlezen gepauzeerd — ▶ leest verder vanaf de pagina die je ziet'); }
+    if (S.active) S.userMoved = true;
+    if (S.mark) { S.mark = null; clearHighlight(); }
+    if (S.playing) { pause(); ctx.toast('Voorlezen gepauzeerd — ▶ leest verder vanaf de plek die je ziet'); }
   }
 
   /* =====================================================================
@@ -588,8 +635,11 @@ window.BwTts = function (ctx) {
   return {
     enabled,
     toggle, play, pause, stop, userNav, openSettings,
-    refresh: () => { if (S.active) highlight(); },
-    reset: () => { stop({ silent: true }); sections.clear(); jobs.clear(); S.needAuth = false; update(); },
+    refresh: () => { if (S.active || S.mark) highlight(); },
+    reveal,
+    /* Waar de lezer na herschikken moet staan: de voorgelezen zin, als de lezer niet zelf verder ging. */
+    anchor: () => (S.active && S.cur && !S.userMoved ? S.cur.cfi : S.mark),
+    reset: () => { stop({ silent: true }); S.mark = null; sections.clear(); jobs.clear(); S.needAuth = false; update(); },
     get active() { return S.active; },
     get playing() { return S.playing; },
   };

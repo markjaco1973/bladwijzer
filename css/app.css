@@ -278,3 +278,7 @@ input[type=range]::-moz-range-thumb { width: 20px; height: 20px; border-radius: 
 #sheet-tts .btn { padding: 8px 18px; }
 #sheet-tts .btn.light { color: #f0c27b; border-color: #f0c27b; }
 #viewer .bw-tts-hl { fill: #f0c27b; fill-opacity: .35; mix-blend-mode: multiply; }
+
+/* scrollweergave: geen schuifbalk, scrollen gaat via de vinger op de gebarenlaag */
+#reader.scroll #viewer .epub-container { scrollbar-width: none; }
+#reader.scroll #viewer .epub-container::-webkit-scrollbar { display: none; }

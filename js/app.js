@@ -41,7 +41,7 @@
   const online = () => navigator.onLine;
 
   /* ---------- instellingen ---------- */
-  const DEFAULTS = { fontSize: 20, lineHeight: 1.55, margin: 18, font: 'orig', align: 'justify', theme: 'sepia', brightness: 100, warmth: 0, keepAwake: true, ttsVoice: '', ttsRate: 1 };
+  const DEFAULTS = { fontSize: 20, lineHeight: 1.55, margin: 18, font: 'orig', align: 'justify', theme: 'sepia', brightness: 100, warmth: 0, keepAwake: true, ttsVoice: '', ttsRate: 1, flow: 'paged' };
   const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('bw.reader') || '{}'));
   const saveSettings = () => localStorage.setItem('bw.reader', JSON.stringify(settings));
   const THEMES = {
@@ -407,10 +407,7 @@
       R.ttsCfi = meta.ttsCfi || null;
       const book = ePub(await blob.arrayBuffer());
       R.book = book;
-      const rendition = book.renderTo('viewer', { width: '100%', height: '100%', flow: 'paginated', spread: 'none', allowScriptedContent: false });
-      R.rendition = rendition;
-      rendition.hooks.content.register(c => styleContents(c));
-      rendition.on('relocated', onRelocated);
+      const rendition = makeRendition();
 
       await rendition.display(meta.pos && meta.pos.cfi ? meta.pos.cfi : undefined).catch(() => rendition.display());
       $('#r-loading').hidden = true;
@@ -439,6 +436,60 @@
       console.error(e);
       if (R.id === id) { toast('Kon dit boek niet openen: ' + (e.message || e)); closeReader(true); }
     }
+  }
+
+  /* Weergave: bladeren (pagina's) of scrollen (doorlopende tekst). */
+  const scrollMode = () => settings.flow === 'scroll';
+  function makeRendition() {
+    const opts = scrollMode()
+      ? { width: '100%', height: '100%', flow: 'scrolled', manager: 'continuous', allowScriptedContent: false }
+      : { width: '100%', height: '100%', flow: 'paginated', spread: 'none', allowScriptedContent: false };
+    const rendition = R.book.renderTo('viewer', opts);
+    R.rendition = rendition;
+    $('#reader').classList.toggle('scroll', scrollMode());
+    rendition.hooks.content.register(c => styleContents(c));
+    rendition.on('relocated', onRelocated);
+    return rendition;
+  }
+  /* CFI van het eerste woord dat nu linksboven op het scherm staat. */
+  function firstVisibleCfi() {
+    if (!R.rendition) return null;
+    const vr = $('#viewer').getBoundingClientRect();
+    for (const c of R.rendition.getContents()) {
+      const doc = c.document, frame = doc && doc.defaultView && doc.defaultView.frameElement;
+      if (!frame) continue;
+      const fr = frame.getBoundingClientRect();
+      if (fr.right < vr.left || fr.left > vr.right || fr.bottom < vr.top || fr.top > vr.bottom) continue;
+      const x0 = Math.max(vr.left, fr.left) - fr.left, y0 = Math.max(vr.top, fr.top) - fr.top;
+      for (let dy = 4; dy < Math.min(400, vr.height); dy += 10) {
+        for (const dx of [4, 30, 80]) {
+          let node = null, off = 0;
+          if (doc.caretPositionFromPoint) { const p = doc.caretPositionFromPoint(x0 + dx, y0 + dy); if (p) { node = p.offsetNode; off = p.offset; } }
+          else if (doc.caretRangeFromPoint) { const r = doc.caretRangeFromPoint(x0 + dx, y0 + dy); if (r) { node = r.startContainer; off = r.startOffset; } }
+          if (!node || node.nodeType !== 3 || !node.nodeValue.trim()) continue;
+          // ook echt op dit scherm (niet een kolom ernaast)?
+          const range = doc.createRange();
+          off = Math.min(off, node.nodeValue.length - 1);
+          range.setStart(node, off); range.setEnd(node, off + 1);
+          const rc = range.getBoundingClientRect(), x = fr.left + rc.left;
+          if (x < vr.left - 6 || x >= vr.right) continue;
+          try { return c.cfiFromRange(range); } catch { return null; }
+        }
+      }
+    }
+    return null;
+  }
+  function scroller() { const m = R.rendition && R.rendition.manager; return m && m.container; }
+  async function switchFlow() {
+    if (!R.book || !R.rendition) return;
+    const ttsAnchor = tts.anchor(), anchor = ttsAnchor || firstVisibleCfi();
+    const target = anchor || (R.loc && R.loc.start.cfi);
+    try { R.rendition.destroy(); } catch {}
+    $('#viewer').innerHTML = '';
+    makeRendition();
+    await go(target);
+    if (anchor && (ttsAnchor || !scrollMode())) await tts.reveal(anchor);
+    hud(ICONS.text, scrollMode() ? 'Scrollen' : 'Bladeren');
   }
 
   function closeReader(fromCode) {
@@ -589,11 +640,16 @@
     R.rendition.getContents().forEach(styleContents);
     if (layoutChanged) {
       clearTimeout(relayoutTimer);
-      relayoutTimer = setTimeout(() => {
+      // de plek vóór het herschikken onthouden: de voorgelezen zin, anders het eerste woord op het scherm
+      // (het 'paginabegin' van epub.js wijst bij lange alinea's naar het begin van de alinea, soms pagina's eerder)
+      const ttsAnchor = tts.anchor(), anchor = ttsAnchor || firstVisibleCfi();
+      const cfi = anchor || (R.loc && R.loc.start.cfi);
+      relayoutTimer = setTimeout(async () => {
         if (!R.rendition) return;
-        const cfi = R.loc && R.loc.start.cfi;
-        R.rendition.resize();
-        if (cfi) go(cfi);
+        // epub.js bladert na resize zelf naar een plek; geef hem meteen de juiste mee
+        R.rendition.resize(undefined, undefined, cfi || undefined);
+        if (cfi) await go(cfi);
+        if (anchor && (ttsAnchor || !scrollMode())) tts.reveal(anchor);
       }, 120);
     }
   }
@@ -602,6 +658,7 @@
     settings[key] = val; saveSettings(); syncControls();
     if (key === 'brightness' || key === 'warmth') return applyLight();
     if (key === 'keepAwake') return val ? requestWake() : releaseWake();
+    if (key === 'flow') return switchFlow();
     applyReader(['fontSize', 'lineHeight', 'margin', 'font'].includes(key));
   }
   function syncControls() {
@@ -650,12 +707,28 @@
     author: () => $('#r-author').textContent,
     goTo: cfi => go(cfi),
     next: () => R.rendition ? R.rendition.next() : Promise.resolve(),
+    prev: () => R.rendition ? R.rendition.prev() : Promise.resolve(),
+    pageWidth: () => { const m = R.rendition && R.rendition.manager; return (m && m.layout && m.layout.delta) || 0; },
+    turn: n => {   // n pagina's vooruit (of terug) in één sprong, binnen het huidige hoofdstuk
+      const rend = R.rendition, m = rend && rend.manager;
+      if (!m || !m.layout || !m.scrollBy || !m.container) return n > 0 ? rend && rend.next() : rend && rend.prev();
+      const max = m.container.scrollWidth - m.layout.delta;
+      const to = clamp(m.container.scrollLeft + n * m.layout.delta, 0, Math.max(0, max));
+      m.scrollBy(to - m.container.scrollLeft, 0, true);
+      return Promise.resolve(rend.reportLocation()).then(() => Promise.resolve(rend.currentLocation())).then(l => { if (rend === R.rendition && l && l.start) onRelocated(l); });
+    },
+    scrollMode,
+    scrollBy: dy => { const c = scroller(); if (c) c.scrollTop += dy; },
     viewport: () => $('#viewer'),
     getTtsCfi: () => R.ttsCfi,
     saveTtsCfi: cfi => { R.ttsCfi = cfi; if (R.id) Store.updateBook(R.id, { ttsCfi: cfi }).catch(() => {}); },
     settings, saveSettings, toast,
     openSheet: id => { showUi(); openSheet(id); },
-    onLayout: () => applyReader(true),   // ruimte voor de spelerbalk
+    onLayout: () => {                    // ruimte voor de spelerbalk
+      // scrollen: tekst loopt gewoon door, opnieuw opbouwen is niet nodig (en traag)
+      if (scrollMode() && R.rendition) { const a = tts.anchor(); if (a) setTimeout(() => tts.reveal(a), 60); return; }
+      applyReader(true);
+    },
   });
 
   /* ---------- gebaren (tikken, vegen, knijpen, helderheid op linkerrand) ---------- */
@@ -669,8 +742,24 @@
   }
   const dist = () => { const [a, b] = Array.from(pts.values()); return Math.hypot(a.x - b.x, a.y - b.y); };
 
+  /* scrollen met de vinger (alleen in scrollweergave), met uitloop na loslaten */
+  let flingRaf = null;
+  const stopFling = () => { if (flingRaf) cancelAnimationFrame(flingRaf); flingRaf = null; };
+  function fling(v) { // v in px/ms, positief = tekst omhoog
+    let last = performance.now();
+    const tick = now => {
+      const c = scroller(); if (!c) return (flingRaf = null);
+      const dt = Math.min(40, now - last); last = now;
+      c.scrollTop += v * dt;
+      v *= Math.pow(0.995, dt);
+      flingRaf = Math.abs(v) > 0.03 ? requestAnimationFrame(tick) : null;
+    };
+    flingRaf = requestAnimationFrame(tick);
+  }
+
   gz.addEventListener('pointerdown', e => {
-    gz.setPointerCapture(e.pointerId);
+    stopFling();
+    try { gz.setPointerCapture(e.pointerId); } catch {}
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pts.size === 2) { g = { type: 'pinch', d0: dist(), f0: settings.fontSize, f: settings.fontSize }; return; }
     if (pts.size === 1) g = { type: 'pending', x0: e.clientX, y0: e.clientY, t0: Date.now(), b0: settings.brightness, edge: e.clientX < Math.max(44, innerWidth * 0.12) };
@@ -685,6 +774,18 @@
     }
     const dx = e.clientX - g.x0, dy = e.clientY - g.y0;
     if (g.type === 'pending' && g.edge && Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) g.type = 'bright';
+    if (g.type === 'pending' && !g.edge && scrollMode() && scroller() && Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
+      if (uiShown()) hideUi();
+      tts.userNav();
+      Object.assign(g, { type: 'scroll', s0: scroller().scrollTop, y0: e.clientY, hist: [] });
+    }
+    if (g.type === 'scroll') {
+      const c = scroller(); if (!c) return;
+      c.scrollTop = g.s0 - (e.clientY - g.y0);
+      g.hist.push({ y: e.clientY, t: performance.now() });
+      if (g.hist.length > 6) g.hist.shift();
+      return;
+    }
     if (g.type === 'bright') {
       const b = Math.round(clamp(g.b0 - dy / (innerHeight * 0.55) * 100, 5, 100));
       if (b !== settings.brightness) { settings.brightness = b; applyLight(); }
@@ -700,6 +801,15 @@
       return;
     }
     if (g.type === 'bright') { saveSettings(); syncControls(); g = null; return; }
+    if (g.type === 'scroll') {
+      const h = g.hist, now = performance.now();
+      g = null;
+      if (h.length > 1 && now - h[h.length - 1].t < 80) {
+        const a = h[0], b = h[h.length - 1], v = -(b.y - a.y) / Math.max(1, b.t - a.t);
+        if (Math.abs(v) > 0.25) fling(clamp(v, -4, 4));
+      }
+      return;
+    }
     const dx = e.clientX - g.x0, dy = e.clientY - g.y0, dt = Date.now() - g.t0;
     g = null;
     if (!R.rendition) return;
@@ -719,6 +829,16 @@
   }
   gz.addEventListener('pointerup', endPointer);
   gz.addEventListener('pointercancel', e => { pts.delete(e.pointerId); if (!pts.size) g = null; });
+  // muiswiel / touchpad (computer)
+  gz.addEventListener('wheel', e => {
+    if (!R.rendition) return;
+    e.preventDefault();
+    if (scrollMode()) { const c = scroller(); if (c) { stopFling(); tts.userNav(); c.scrollTop += e.deltaY; } return; }
+    if (Math.abs(e.deltaY) < 20 || wheelLock) return;
+    wheelLock = true; setTimeout(() => (wheelLock = false), 350);
+    tts.userNav(); e.deltaY > 0 ? R.rendition.next() : R.rendition.prev();
+  }, { passive: false });
+  let wheelLock = false;
 
   document.addEventListener('keydown', e => {
     if ($('#reader').hidden || !R.rendition) return;
