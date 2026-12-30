@@ -1,9 +1,10 @@
 /* Bladwijzer — voorlezen met Google Cloud Text-to-Speech.
  *
- * De tekst wordt per zin naar de eigen voorleesserver gestuurd (server/tts),
+ * De tekst wordt per alinea naar de eigen voorleesserver gestuurd (server/tts),
  * die met Google praat. Er staat geen sleutel in de app: de server controleert
  * je Google-login. Gemaakte audio wordt op de telefoon bewaard (IndexedDB),
- * zodat dezelfde zin nooit twee keer betaald hoeft te worden.
+ * zodat dezelfde alinea nooit twee keer betaald hoeft te worden. Welke zin er
+ * klinkt, wordt afgeleid uit de stiltes in de audio (js/speech.js).
  *
  * Gebruik: const tts = BwTts(ctx) — zie app.js voor ctx.
  */
@@ -12,8 +13,7 @@ window.BwTts = function (ctx) {
   const $ = s => document.querySelector(s);
   const BASE = ((window.BW_CONFIG && BW_CONFIG.ttsUrl) || '').replace(/\/+$/, '');
   const LOOKAHEAD_CHARS = 1500;   // zoveel tekst alvast ophalen
-  const LOOKAHEAD_MAX = 6;        // maar nooit meer dan zoveel zinnen
-  const MAX_SENTENCE = 1200;      // langere zinnen worden opgeknipt
+  const LOOKAHEAD_MAX = 4;        // maar nooit meer dan zoveel stukken
   const CACHE_MAX = 300 * 1024 * 1024;
   const ENCODING = 'OGG_OPUS';
   const RATES = [0.8, 0.9, 1, 1.1, 1.25, 1.4, 1.6, 1.8, 2];
@@ -22,10 +22,12 @@ window.BwTts = function (ctx) {
   const audio = new Audio();
   audio.preload = 'auto';
   const S = { active: false, playing: false, loading: false, ptr: null, cur: null, gen: 0, needAuth: false, switching: false, turnAt: null,
+    track: null,        // geladen audio: { key, si, from, to, times } (times = begin van elke zin)
     userMoved: false,   // de lezer heeft zelf gebladerd/gescrold sinds de laatste voorgelezen zin
-    mark: null };       // na stoppen: CFI van de laatst voorgelezen zin (blijft gemarkeerd)
+    mark: null,
+    pendingNext: false };  // gepauzeerd precies tussen twee alinea's       // na stoppen: CFI van de laatst voorgelezen zin (blijft gemarkeerd)
   const sections = new Map();   // spine-index -> Promise<zin[]>
-  const jobs = new Map();       // audio-sleutel -> Promise<Blob>
+  const jobs = new Map();       // audio-sleutel -> Promise<{ blob, times }>
   let curUrl = null, puts = 0, hlWin = null, hlAnno = null, sampleAudio = null;
 
   const enabled = !!BASE && !!window.ePub && !!ePub.CFI;
@@ -39,30 +41,6 @@ window.BwTts = function (ctx) {
      ===================================================================== */
   const BLOCK = /^(P|DIV|H[1-6]|LI|BLOCKQUOTE|TD|TH|DT|DD|PRE|FIGCAPTION|CAPTION|SECTION|ARTICLE|ASIDE|HEADER|FOOTER|BODY|TR|UL|OL|DL|TABLE|FIGURE|NAV|ADDRESS|CENTER)$/;
   const SKIP = /^(SCRIPT|STYLE|RT|RP|NOSCRIPT|SUP|TITLE|HEAD)$/; // sup = voetnootnummers
-  const segmenter = window.Intl && Intl.Segmenter ? new Intl.Segmenter('nl', { granularity: 'sentence' }) : null;
-
-  function splitSentences(text) {
-    const raw = [];
-    if (segmenter) for (const s of segmenter.segment(text)) raw.push([s.index, s.index + s.segment.length]);
-    else { const re = /[^.!?…]+(?:[.!?…]+["'”’»)]*\s*|$)/g; let m; while ((m = re.exec(text)) && m[0]) raw.push([m.index, m.index + m[0].length]); }
-    const out = [];
-    for (let [a, b] of raw) {
-      while (a < b && /\s/.test(text[a])) a++;
-      while (b > a && /\s/.test(text[b - 1])) b--;
-      if (!/[\p{L}\p{N}]/u.test(text.slice(a, b))) continue;
-      while (b - a > MAX_SENTENCE) {
-        const part = text.slice(a, a + MAX_SENTENCE);
-        let cut = Math.max(part.lastIndexOf(', '), part.lastIndexOf('; '), part.lastIndexOf(': '));
-        if (cut < MAX_SENTENCE / 2) cut = part.lastIndexOf(' ');
-        if (cut < 1) cut = MAX_SENTENCE - 1;
-        out.push([a, a + cut + 1]);
-        a += cut + 1; while (a < b && /\s/.test(text[a])) a++;
-      }
-      if (b > a) out.push([a, b]);
-    }
-    return out;
-  }
-
   function locate(parts, off, isEnd) {
     for (const p of parts) {
       const len = p.node.nodeValue.length;
@@ -84,18 +62,20 @@ window.BwTts = function (ctx) {
     let group = null;
     const flush = () => {
       if (!group || !group.text.trim()) { group = null; return; }
-      for (const [a, b] of splitSentences(group.text)) {
+      for (const [a, b] of BwSpeech.splitSentences(group.text)) {
         try {
           const range = doc.createRange();
           const [sn, so] = locate(group.parts, a, false), [en, eo] = locate(group.parts, b, true);
           range.setStart(sn, so); range.setEnd(en, eo);
-          out.push({ text: group.text.slice(a, b).replace(/\s+/g, ' ').trim(), cfi: new ePub.CFI(range, cfiBase).toString() });
+          out.push({ text: group.text.slice(a, b).replace(/\s+/g, ' ').trim(), cfi: new ePub.CFI(range, cfiBase).toString(),
+            block: group.block, heading: /^H[1-6]$/.test(tag(group.block)) });
         } catch (e) { /* zin overslaan */ }
       }
       group = null;
     };
-    const walker = doc.createTreeWalker(body, 4 /* SHOW_TEXT */);
+    const walker = doc.createTreeWalker(body, 5 /* SHOW_ELEMENT | SHOW_TEXT */);
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (n.nodeType === 1) { if (tag(n) === 'BR' && group) group.text += ' '; continue; } // anders plakken woorden aan elkaar
       if (skipped(n)) continue;
       const block = blockOf(n);
       if (!group || group.block !== block) { flush(); group = { block, parts: [], text: '' }; }
@@ -103,6 +83,7 @@ window.BwTts = function (ctx) {
       group.text += n.nodeValue;
     }
     flush();
+    out.chunks = BwSpeech.makeChunks(out);
     return out;
   }
 
@@ -143,7 +124,6 @@ window.BwTts = function (ctx) {
     const i = list.findIndex(s => cmp(s.cfi, cfi) >= 0);
     return i >= 0 ? { si, i } : step({ si, i: list.length - 1 }, 1);
   }
-  const onPage = (cfi, loc) => !!(loc && loc.start && loc.end && cmp(cfi, loc.start.cfi) >= 0 && cmp(cfi, loc.end.cfi) <= 0);
 
   /* =====================================================================
      AUDIO OPHALEN (met cache)
@@ -181,38 +161,64 @@ window.BwTts = function (ctx) {
     } finally { release(); }
   }
 
-  function getAudio(text, voice) {
-    const key = voice + '|' + ENCODING + '|' + text;
+  const audioKey = (text, v) => v + '|' + ENCODING + '|' + text;
+
+  /* lens = lengte van elke zin in dit stuk; geeft { blob, times }. */
+  function getAudio(text, voice, lens = [text.length]) {
+    const key = audioKey(text, voice);
     if (jobs.has(key)) return jobs.get(key);
     const job = (async () => {
       const id = await sha(key);
       const hit = await Store.ttsGet(id).catch(() => null);
-      if (hit && hit.blob) return hit.blob;
+      if (hit && hit.blob) return { blob: hit.blob, times: hit.times && hit.times.length === lens.length ? hit.times : await sentenceTimes(hit.blob, lens) };
       const blob = await synth(text, voice);
-      Store.ttsPut(id, { blob, size: blob.size, t: Date.now() })
+      const times = await sentenceTimes(blob, lens);
+      Store.ttsPut(id, { blob, times, size: blob.size, t: Date.now() })
         .then(() => { if (++puts % 25 === 0) Store.ttsTrim(CACHE_MAX); })
         .catch(() => {});
-      return blob;
+      return { blob, times };
     })();
     jobs.set(key, job);
     job.catch(() => jobs.delete(key));
-    if (jobs.size > 40) jobs.delete(jobs.keys().next().value);
+    if (jobs.size > 20) jobs.delete(jobs.keys().next().value);
     return job;
+  }
+  /* Begintijd van elke zin; null als de audio niet te ontleden is (dan schatten op de speelduur). */
+  async function sentenceTimes(blob, lens) {
+    if (lens.length < 2) return [0];
+    try {
+      const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      const buf = await new Ctx(1, 1, 16000).decodeAudioData(await blob.arrayBuffer());
+      return BwSpeech.alignSamples(buf.getChannelData(0), buf.sampleRate, lens);
+    } catch { return null; }
+  }
+
+  /* Het stuk (alinea) waar deze zin in zit, met de tekst zoals de stem die moet uitspreken. */
+  async function chunkOf(ptr) {
+    const list = await loadSection(ptr.si), c = list.chunks[list[ptr.i].chunk];
+    const said = list.slice(c.from, c.to + 1).map(s => BwSpeech.speakable(s.text, sayList()));
+    return { si: ptr.si, from: c.from, to: c.to, text: said.join(' '), lens: said.map(t => t.length), heading: list[c.from].heading };
   }
 
   async function prefetch(ptr, gen) {
     let p = ptr, chars = 0, n = 0;
     const v = voice();
     try {
+      let c = await chunkOf(p);
       while (n < LOOKAHEAD_MAX && chars < LOOKAHEAD_CHARS) {
-        p = await step(p, 1);
+        p = await step({ si: c.si, i: c.to }, 1);
         if (!p || gen !== S.gen) return;
-        const s = await sentenceAt(p);
-        chars += s.text.length; n++;
-        getAudio(s.text, v).catch(() => {});
+        c = await chunkOf(p);
+        chars += c.text.length; n++;
+        getAudio(c.text, v, c.lens).catch(() => {});
       }
     } catch { /* vooruit ophalen is een extraatje */ }
   }
+
+  /* ---------- eigen uitspraaklijst: [{ w: woord, s: klinkt als }] ---------- */
+  let sayCache = null;
+  const sayList = () => sayCache || (sayCache = JSON.parse(localStorage.getItem('bw.say') || '[]'));
+  function saveSay(list) { sayCache = list; S.track = null; /* ▶ spreekt deze alinea opnieuw in */ localStorage.setItem('bw.say', JSON.stringify(list)); }
 
   /* =====================================================================
      STEMMEN
@@ -328,36 +334,42 @@ window.BwTts = function (ctx) {
 
   async function showSentence(s, gen) {
     S.cur = s; S.turnAt = null; S.userMoved = false; S.mark = null;
-    if (!isVisible(s.cfi)) {
-      if (ctx.scrollMode() && !document.hidden) await reveal(s.cfi);
-      else {
-        const p = ctx.goTo(s.cfi);
-        // met het scherm uit tekent de browser niet; dan niet wachten (bijwerken gebeurt bij terugkomen)
-        if (!document.hidden) {
-          await Promise.race([p, wait(2000)]);
-          // epub.js komt soms een pagina te vroeg uit: naar de juiste pagina springen
-          if (gen === S.gen && !isVisible(s.cfi)) await reveal(s.cfi);
-        }
-      }
-    }
+    ctx.savePlace(s.cfi);                 // luisteren telt mee als leespositie, ook met het scherm uit
+    if (document.hidden) return;          // niets te tekenen; bijwerken gebeurt bij terugkomen
+    if (!isVisible(s.cfi)) await reveal(s.cfi);
+    if (gen !== S.gen || S.cur !== s) return;
     // loopt de zin door op de volgende pagina? Dan halverwege omslaan
-    if (gen !== S.gen) return;
     const v = !document.hidden && !ctx.scrollMode() && visibility(s.cfi);
     if (v && v.first && v.continues && v.frac > 0.05 && v.frac < 0.98) S.turnAt = v.frac;
     highlight();
   }
-  audio.addEventListener('timeupdate', () => {
-    if (!S.turnAt || !S.playing || !audio.duration || document.hidden) return;
-    if (audio.currentTime / audio.duration >= S.turnAt) {
+
+  /* Volgen welke zin er klinkt binnen de alinea. */
+  const startOf = i => { const t = S.track; return !t || i <= t.from ? 0 : i > t.to ? audio.duration : t.times[i - t.from]; };
+  async function follow() {
+    const t = S.track;
+    if (!t || !S.playing || S.switching || !audio.duration || audio.seeking) return;
+    let i = t.from;
+    while (i < t.to && audio.currentTime >= startOf(i + 1)) i++;
+    if (i > S.ptr.i) {
+      const gen = S.gen, s = await sentenceAt({ si: t.si, i });
+      if (gen !== S.gen || t !== S.track || !S.playing || S.ptr.i >= i) return;
+      S.ptr = { si: t.si, i };
+      showSentence(s, gen);
+      return;
+    }
+    if (!S.turnAt || document.hidden) return;
+    const a = startOf(S.ptr.i), b = startOf(S.ptr.i + 1);
+    if ((audio.currentTime - a) / (b - a) >= S.turnAt) {
       S.turnAt = null;
       Promise.race([ctx.next(), wait(1500)]).then(highlight);
     }
-  });
+  }
+  audio.addEventListener('timeupdate', follow);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && S.active && S.cur) {
-      if (!isVisible(S.cur.cfi) && !S.userMoved) reveal(S.cur.cfi);
-      else highlight();
-    }
+    if (document.hidden || !S.active || !S.cur || S.userMoved) return;
+    const s = S.cur;
+    reveal(s.cfi).then(() => { if (S.cur === s && S.playing) showSentence(s, S.gen); });
   });
 
   /* =====================================================================
@@ -366,44 +378,58 @@ window.BwTts = function (ctx) {
   async function playAt(ptr) {
     const gen = ++S.gen;
     S.ptr = ptr; S.active = true;
-    let s;
-    try { s = await sentenceAt(ptr); } catch (e) { if (gen === S.gen) fail(e); return; }
+    let s, c;
+    try { s = await sentenceAt(ptr); if (s) c = await chunkOf(ptr); } catch (e) { if (gen === S.gen) fail(e); return; }
     if (gen !== S.gen) return;
     if (!s) return finish();
-    ctx.saveTtsCfi(s.cfi);
     await showSentence(s, gen);
     if (gen !== S.gen) return;
-    S.loading = true; update();
-    let blob;
-    try { blob = await getAudio(s.text, voice()); } catch (e) { if (gen === S.gen) fail(e); return; }
-    if (gen !== S.gen) return;
-    S.loading = false;
-    S.switching = true;
-    if (curUrl) URL.revokeObjectURL(curUrl);
-    curUrl = URL.createObjectURL(blob);
-    audio.src = curUrl;
+    const key = audioKey(c.text, voice());
+    if (!S.track || S.track.key !== key || S.track.si !== c.si || S.track.from !== c.from || !audio.src) {
+      S.track = null; S.loading = true; update();
+      let got;
+      try { got = await getAudio(c.text, voice(), c.lens); } catch (e) { if (gen === S.gen) fail(e); return; }
+      if (gen !== S.gen) return;
+      S.switching = true;
+      if (curUrl) URL.revokeObjectURL(curUrl);
+      curUrl = URL.createObjectURL(got.blob);
+      const ready = new Promise(r => { audio.onloadedmetadata = audio.onerror = r; });
+      audio.src = curUrl;
+      await Promise.race([ready, wait(3000)]);
+      if (gen !== S.gen) return;
+      S.track = { key, si: c.si, from: c.from, to: c.to, times: got.times || BwSpeech.estimate(c.lens, 0, audio.duration || 1) };
+    }
+    S.loading = false; S.switching = true;
     audio.defaultPlaybackRate = audio.playbackRate = rate();
     audio.preservesPitch = true;
+    const at = startOf(ptr.i);
+    if (Math.abs(audio.currentTime - at) > 0.05) audio.currentTime = at;
     if (!S.playing) { S.switching = false; update(); return; } // intussen op pauze gezet
     try { await audio.play(); }
     catch (e) {
-      S.switching = false;
-      if (gen === S.gen) { S.playing = false; update(); ctx.toast('Tik op ▶ om voor te lezen'); }
+      if (gen !== S.gen) return;
+      S.switching = false; S.playing = false; update(); ctx.toast('Tik op ▶ om voor te lezen');
       return;
     }
+    if (gen !== S.gen) return;
     S.switching = false;
     update();
     prefetch(ptr, gen);
   }
 
   audio.addEventListener('ended', async () => {
-    if (!S.playing || !S.ptr) return;
+    if (!S.playing || !S.ptr || !S.track) return;
     const gen = S.gen;
-    let nx = null;
-    try { nx = await step(S.ptr, 1); } catch (e) { return fail(e); }
+    let nx = null, head = false;
+    try {
+      nx = await step({ si: S.track.si, i: S.track.to }, 1);
+      if (nx) head = (await sentenceAt({ si: S.track.si, i: S.track.to })).heading || (await sentenceAt(nx)).heading;
+    } catch (e) { return fail(e); }
     if (gen !== S.gen) return;
     if (!nx) return finish(true);
-    playAt(nx);
+    // korte adempauze tussen alinea's, iets langer rond een kop
+    if (!document.hidden) { await wait((head ? 600 : 200) / rate()); if (gen !== S.gen) return; }
+    if (S.playing) playAt(nx); else { S.ptr = nx; S.pendingNext = true; }
   });
   // gepauzeerd van buitenaf (koptelefoon eruit, ander geluid)
   audio.addEventListener('pause', () => {
@@ -412,7 +438,7 @@ window.BwTts = function (ctx) {
   });
 
   function fail(e) {
-    S.loading = false; S.playing = false;
+    S.loading = false; S.playing = false; S.switching = false;
     audio.pause();
     if (e && e.needAuth) { S.needAuth = true; ctx.toast('Log opnieuw in bij Google — tik op ▶'); }
     else if (e && e.offline) ctx.toast('Geen verbinding — voorlezen gepauzeerd');
@@ -442,13 +468,9 @@ window.BwTts = function (ctx) {
     let ptr = null;
     try {
       await ensureVoice();
-      const last = ctx.getTtsCfi();
-      if (last && (isVisible(last) || (visibility(last) === null && onPage(last, loc)))) {
-        const si = new ePub.CFI(last).spinePos;
-        const i = ((await loadSection(si)) || []).findIndex(s => s.cfi === last);
-        if (i >= 0) ptr = { si, i };
-      }
-      if (!ptr) ptr = await ptrFrom(loc.start.cfi);
+      const place = ctx.place(), last = S.cur && S.cur.cfi;
+      // de laatst voorgelezen zin staat nog in beeld: daar verder, anders op de leesplek
+      ptr = await ptrFrom(last && isVisible(last) ? last : place || loc.start.cfi);
     } catch (e) { if (gen === S.gen) fail(e); return; }
     if (gen !== S.gen) return;
     if (!ptr) { ctx.toast('Hier staat geen tekst om voor te lezen'); return stop({ keepPage: true }); }
@@ -460,8 +482,13 @@ window.BwTts = function (ctx) {
     if (!enabled) return ctx.toast('Voorlezen is niet beschikbaar');
     if (!ensureAuth(play)) return;
     if (S.active && S.loading) { S.playing = true; update(); return; }
-    if (S.active && S.cur && audio.src && !audio.ended && isVisible(S.cur.cfi)) {
-      S.playing = true; S.switching = true;
+    if (S.active && S.pendingNext && !S.userMoved) { S.playing = true; S.pendingNext = false; update(); return playAt(S.ptr); }
+    S.pendingNext = false;
+    if (S.active && S.cur && S.track && audio.src && !audio.ended && (!S.userMoved || isVisible(S.cur.cfi))) {
+      S.playing = true; S.switching = true; S.userMoved = false;
+      ctx.savePlace(S.cur.cfi);
+      const v = visibility(S.cur.cfi);
+      if (!document.hidden && !(v && v.frac > 0)) reveal(S.cur.cfi);
       audio.playbackRate = rate();
       audio.play().then(() => { S.switching = false; update(); highlight(); }).catch(() => { S.switching = false; start(); });
       return;
@@ -477,12 +504,12 @@ window.BwTts = function (ctx) {
 
   /* Stoppen. Heeft de lezer niet zelf verder gebladerd, dan blijft de laatst
      voorgelezen zin in beeld en gemarkeerd, tot je zelf bladert of scrolt.
-     (Het verplaatsen gebeurt in één keer bij het herschikken van de lezer, zie anchor().) */
+     De plek zelf is al bewaard (ctx.savePlace). */
   function stop({ keepPage = false, silent = false } = {}) {
     S.gen++;
     S.switching = true; audio.pause(); audio.removeAttribute('src'); audio.load(); S.switching = false;
     const cur = S.cur, moved = S.userMoved;
-    Object.assign(S, { active: false, playing: false, loading: false, ptr: null, cur: null, turnAt: null, userMoved: false });
+    Object.assign(S, { active: false, playing: false, loading: false, ptr: null, cur: null, turnAt: null, userMoved: false, track: null, pendingNext: false });
     S.mark = cur && !moved && !silent && !keepPage ? cur.cfi : null;
     clearHighlight();
     if (!silent) update();
@@ -493,10 +520,10 @@ window.BwTts = function (ctx) {
     if (!S.ptr) return;
     let target = S.ptr;
     // terug: binnen de eerste 2 seconden naar de vorige zin, anders deze zin opnieuw
-    if (dir > 0 || audio.currentTime < 2) target = await step(S.ptr, dir);
+    if (dir > 0 || audio.currentTime - startOf(S.ptr.i) < 2) target = await step(S.ptr, dir);
     if (!target) return;
-    S.playing = true;
-    S.switching = true; audio.pause(); S.switching = false;
+    S.playing = true; S.pendingNext = false;
+    S.switching = true; audio.pause();
     playAt(target);
   }
 
@@ -518,12 +545,22 @@ window.BwTts = function (ctx) {
   };
   const setIcon = (btn, path) => { btn.querySelector('svg').innerHTML = path; };
 
+  /* De balk ligt over de pagina heen (de tekst verschuift nooit) en krimpt na een paar
+     tellen tot een klein knopje onderaan, zodat de onderste regels leesbaar blijven. */
+  let barTimer = null;
+  function expandBar() {
+    const bar = $('#tts-bar');
+    bar.classList.remove('mini');
+    clearTimeout(barTimer);
+    barTimer = setTimeout(() => bar.classList.add('mini'), 4000);
+  }
+
   function update() {
     const bar = $('#tts-bar');
     if (!bar) return;
     bar.hidden = !S.active;
     const reader = $('#reader');
-    if (reader.classList.contains('tts-on') !== S.active) { reader.classList.toggle('tts-on', S.active); ctx.onLayout(); }
+    if (reader.classList.contains('tts-on') !== S.active) { reader.classList.toggle('tts-on', S.active); expandBar(); }
     const playBtn = $('#tts-play');
     playBtn.classList.toggle('loading', S.loading && S.playing);
     setIcon(playBtn, S.playing ? ICON.pause : ICON.play);
@@ -607,7 +644,7 @@ window.BwTts = function (ctx) {
     if (S.playing) pause();
     const btn = $('#tts-sample'); btn.disabled = true; btn.textContent = 'Laden…';
     try {
-      const blob = await getAudio(SAMPLE, voice());
+      const { blob } = await getAudio(SAMPLE, voice());
       if (sampleAudio) { sampleAudio.pause(); URL.revokeObjectURL(sampleAudio.src); }
       sampleAudio = new Audio(URL.createObjectURL(blob));
       sampleAudio.playbackRate = rate(); sampleAudio.preservesPitch = true;
@@ -616,9 +653,42 @@ window.BwTts = function (ctx) {
     finally { btn.disabled = false; btn.textContent = 'Beluister'; }
   }
 
+  /* ---------- eigen uitspraak ---------- */
+  function renderSay() {
+    const ul = $('#say-list'); ul.innerHTML = '';
+    for (const it of sayList()) {
+      const li = document.createElement('li'), t = document.createElement('span'), b = document.createElement('button');
+      t.textContent = it.w + ' → ' + it.s;
+      b.type = 'button'; b.className = 'btn ghost'; b.textContent = 'Wis'; b.setAttribute('aria-label', it.w + ' wissen');
+      b.addEventListener('click', () => { saveSay(sayList().filter(x => x !== it)); renderSay(); });
+      li.append(t, b); ul.append(li);
+    }
+    if (!ul.children.length) { const li = document.createElement('li'); li.className = 'muted'; li.textContent = 'Nog geen woorden'; ul.append(li); }
+  }
+  async function hearSay() {
+    const s = $('#say-as').value.trim() || $('#say-word').value.trim();
+    if (!s) return ctx.toast('Vul eerst een woord in');
+    if (!ensureAuth(hearSay)) return;
+    if (S.playing) pause();
+    try {
+      const { blob } = await getAudio(s, voice());
+      if (sampleAudio) { sampleAudio.pause(); URL.revokeObjectURL(sampleAudio.src); }
+      sampleAudio = new Audio(URL.createObjectURL(blob));
+      await sampleAudio.play();
+    } catch (e) { if (e && e.needAuth) S.needAuth = true; ctx.toast(e.message || 'Beluisteren mislukt'); }
+  }
+  function addSay() {
+    const w = $('#say-word').value.trim(), s = $('#say-as').value.trim();
+    if (!w || !s) return ctx.toast('Vul beide vakken in');
+    saveSay([...sayList().filter(x => x.w.toLowerCase() !== w.toLowerCase()), { w, s }].sort((a, b) => a.w.localeCompare(b.w)));
+    $('#say-word').value = $('#say-as').value = '';
+    renderSay();
+  }
+
   function bind() {
     if (!enabled) { const b = $('#r-tts'); if (b) b.hidden = true; return; }
     setIcon($('#tts-prev'), ICON.prev); setIcon($('#tts-next'), ICON.next); setIcon($('#tts-play'), ICON.play);
+    $('#tts-bar').addEventListener('click', expandBar, true);
     $('#tts-play').addEventListener('click', toggle);
     $('#tts-prev').addEventListener('click', () => skip(-1));
     $('#tts-next').addEventListener('click', () => skip(1));
@@ -631,6 +701,10 @@ window.BwTts = function (ctx) {
     });
     $('#tts-rate-range').addEventListener('input', e => setRate(Number(e.target.value)));
     $('#tts-sample').addEventListener('click', sample);
+    $('#tts-say').addEventListener('click', () => { if (S.playing) pause(); renderSay(); $('#dlg-say').showModal(); });
+    $('#say-add').addEventListener('click', addSay);
+    $('#say-hear').addEventListener('click', hearSay);
+    $('#say-close').addEventListener('click', () => $('#dlg-say').close());
     $('#tts-voices-refresh').addEventListener('click', () => { if (ensureAuth(() => fillVoices(true))) fillVoices(true); });
     $('#tts-clear').addEventListener('click', async () => { await Store.ttsClear(); jobs.clear(); showCache(); ctx.toast('Voorleescache geleegd'); });
   }
@@ -642,8 +716,7 @@ window.BwTts = function (ctx) {
     refresh: () => { if (S.active || S.mark) highlight(); },
     reveal,
     where: visibility,
-    /* Waar de lezer na herschikken moet staan: de voorgelezen zin, als de lezer niet zelf verder ging. */
-    anchor: () => (S.active && S.cur && !S.userMoved ? S.cur.cfi : S.mark),
+    expandBar,
     reset: () => { stop({ silent: true }); S.mark = null; sections.clear(); jobs.clear(); S.needAuth = false; update(); },
     get active() { return S.active; },
     get playing() { return S.playing; },

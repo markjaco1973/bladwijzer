@@ -252,7 +252,6 @@ input[type=range]::-moz-range-thumb { width: 20px; height: 20px; border-radius: 
 #dim { position: absolute; inset: 0; z-index: 91; pointer-events: none; background: #000; opacity: 0; }
 
 /* ============ Voorlezen ============ */
-#reader.tts-on #viewer { bottom: calc(var(--safe-bottom) + 92px); }
 #tts-bar {
   position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(var(--safe-bottom) + 28px); z-index: 15;
   display: flex; align-items: center; gap: 2px; padding: 4px 6px; border-radius: 999px;
@@ -260,6 +259,13 @@ input[type=range]::-moz-range-thumb { width: 20px; height: 20px; border-radius: 
   transition: bottom .22s ease;
 }
 #reader.ui #tts-bar { bottom: calc(var(--safe-bottom) + 132px); }
+/* ingeklapt: klein knopje in de statusregel, zodat er geen tekst onder de balk zit */
+#reader:not(.ui) #tts-bar.mini { bottom: calc(var(--safe-bottom) + 1px); padding: 0; background: none; box-shadow: none; }
+#reader:not(.ui) #tts-bar.mini > :not(#tts-play) { display: none; }
+#reader:not(.ui) #tts-bar.mini #tts-play { padding: 3px; margin: 0; opacity: .85; }
+#reader:not(.ui) #tts-bar.mini #tts-play svg { width: 21px; height: 21px; }
+#reader:not(.ui) #tts-bar.mini #tts-play::before { content: ""; position: absolute; inset: -8px -24px -4px; }
+#reader.tts-on #st-chapter { max-width: 40%; }
 #tts-bar .icon-btn { padding: 9px; }
 #tts-bar .icon-btn:active { background: rgba(255,255,255,.14); }
 #tts-play { background: #f0c27b; color: #2b2118; margin: 0 2px; position: relative; }
@@ -282,3 +288,8 @@ input[type=range]::-moz-range-thumb { width: 20px; height: 20px; border-radius: 
 /* scrollweergave: geen schuifbalk, scrollen gaat via de vinger op de gebarenlaag */
 #reader.scroll #viewer .epub-container { scrollbar-width: none; }
 #reader.scroll #viewer .epub-container::-webkit-scrollbar { display: none; }
+
+/* eigen uitspraak */
+.say-list { list-style: none; margin: 12px 0; padding: 0; max-height: 34vh; overflow: auto; }
+.say-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.say-list .btn { padding: 6px 12px; }

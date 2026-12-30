@@ -198,11 +198,15 @@
       <button class="btn" id="tts-sample">Beluister</button>
     </div>
     <div class="row">
+      <span class="lbl">Uitspraak</span>
+      <button class="btn ghost light" id="tts-say">Woorden aanpassen</button>
+    </div>
+    <div class="row">
       <span class="lbl">Cache</span>
       <span id="tts-cache" class="small" style="flex:1;opacity:.85"></span>
       <button class="btn ghost light" id="tts-clear">Legen</button>
     </div>
-    <p class="hint">De zin die wordt voorgelezen licht op en de pagina bladert vanzelf mee. Blader je zelf, dan pauzeert het voorlezen; ▶ leest verder vanaf de pagina die je ziet. Bewaarde zinnen kosten niets en werken ook offline.</p>
+    <p class="hint">De zin die wordt voorgelezen licht op en de pagina bladert vanzelf mee. Blader je zelf, dan pauzeert het voorlezen; ▶ leest verder vanaf de pagina die je ziet. Lezen en luisteren delen dezelfde plek. Bewaarde alinea's kosten niets en werken ook offline.</p>
   </div>
 
   <!-- Inhoudsopgave -->
@@ -270,6 +274,22 @@
   </div>
 </dialog>
 
+<!-- ============ EIGEN UITSPRAAK ============ -->
+<dialog id="dlg-say">
+  <div class="dlg">
+    <h2>Uitspraak aanpassen</h2>
+    <p class="muted small">Spreekt de stem een naam of woord verkeerd uit? Schrijf het zoals het moet klinken, bijvoorbeeld <b>Siobhan</b> als <b>Sjivòn</b>.</p>
+    <input type="text" id="say-word" placeholder="Woord in het boek" aria-label="Woord in het boek" autocomplete="off" spellcheck="false">
+    <input type="text" id="say-as" placeholder="Klinkt als" aria-label="Klinkt als" autocomplete="off" spellcheck="false">
+    <div class="btn-row">
+      <button type="button" class="btn" id="say-add">Toevoegen</button>
+      <button type="button" class="btn ghost" id="say-hear">Beluister</button>
+    </div>
+    <ul id="say-list" class="say-list"></ul>
+    <div class="btn-row end"><button type="button" class="btn" id="say-close">Klaar</button></div>
+  </div>
+</dialog>
+
 <div id="toast" hidden></div>
 
 <script src="js/config.js"></script>
@@ -277,6 +297,7 @@
 <script src="vendor/epub.min.js"></script>
 <script src="js/store.js"></script>
 <script src="js/drive.js"></script>
+<script src="js/speech.js"></script>
 <script src="js/tts.js"></script>
 <script src="js/app.js"></script>
 </body>

@@ -394,10 +394,12 @@
   /* =====================================================================
      LEZER
      ===================================================================== */
-  const R = { book: null, rendition: null, id: null, entry: null, loc: null, tocFlat: [], locationsReady: false, wake: null, saveTimer: null };
+  const R = { book: null, rendition: null, id: null, entry: null, loc: null, tocFlat: [], locationsReady: false, wake: null, saveTimer: null,
+    place: null, moving: 0, scrolled: false };
 
+  let openSeq = 0;
   async function openBook(entry) {
-    const id = entry.id;
+    const id = entry.id, seq = ++openSeq, live = () => seq === openSeq;   // sneller gesloten of iets anders geopend: stoppen
     R.id = id; R.entry = entry; R.locationsReady = false;
     $('#library').hidden = true; $('#reader').hidden = false;
     $('#reader').classList.remove('ui');
@@ -415,23 +417,26 @@
         $('#r-loading-text').textContent = 'Ophalen uit Google Drive…';
         blob = await Drive.download(id, entry.size, p => ($('#r-loading-text').textContent = `Ophalen uit Google Drive… ${Math.round(p * 100)}%`));
       }
-      if (R.id !== id) return; // intussen gesloten
       const meta = (await Store.getBook(id)) || {};
       const quick = JSON.parse(localStorage.getItem(posKey(id)) || 'null');
       if (quick && quick.cfi && (!meta.pos || !meta.pos.t || quick.t > meta.pos.t)) meta.pos = quick;
       R.prevPct = meta.pos && meta.pos.pct;
-      R.ttsCfi = meta.ttsCfi || null;
-      const book = ePub(await blob.arrayBuffer());
+      const data = await blob.arrayBuffer();
+      if (!live()) return; // intussen gesloten
+      const book = ePub(data);
       R.book = book;
       const rendition = makeRendition();
 
       const saved = meta.pos && meta.pos.cfi;
+      R.place = saved || null;
       R.restoring = true;   // tijdens terugzetten niets opslaan (tussenstappen zijn niet de echte plek)
-      await rendition.display(saved || undefined).catch(() => rendition.display());
+      await rendition.display(saved || undefined).catch(() => { if (live()) return rendition.display(); });
       // epub.js rekent de pagina uit vóór onze opmaak (lettergrootte) is toegepast en komt dan
       // soms pagina's te vroeg uit: controleren waar de opgeslagen plek echt staat en daarheen springen
       if (saved && R.rendition === rendition) { await tts.reveal(saved); await new Promise(r => setTimeout(r, 300)); if (R.rendition === rendition) await tts.reveal(saved); }
+      if (R.rendition !== rendition) return;
       R.restoring = false;
+      if (!saved) capturePlace();
       if (saved && scrollMode()) pinScroll(saved);
       $('#r-loading').hidden = true;
 
@@ -456,9 +461,10 @@
       R.locationsReady = true;
       if (R.loc) onRelocated(R.loc);
     } catch (e) {
+      if (!live()) return;
       console.error(e);
       R.restoring = false;
-      if (R.id === id) { toast('Kon dit boek niet openen: ' + (e.message || e)); closeReader(true); }
+      { toast('Kon dit boek niet openen: ' + (e.message || e)); closeReader(true); }
     }
   }
 
@@ -469,10 +475,12 @@
       ? { width: '100%', height: '100%', flow: 'scrolled', manager: 'continuous', allowScriptedContent: false }
       : { width: '100%', height: '100%', flow: 'paginated', spread: 'none', allowScriptedContent: false };
     const rendition = R.book.renderTo('viewer', opts);
-    R.rendition = rendition;
+    R.rendition = rendition; R.moving = 0; R.scrolled = false;
     $('#reader').classList.toggle('scroll', scrollMode());
     rendition.hooks.content.register(c => styleContents(c));
-    rendition.on('relocated', onRelocated);
+    rendition.on('relocated', loc => { if (rendition === R.rendition) onRelocated(loc); });
+    // ander schermformaat (draaien, balken van de telefoon): terug naar de leesplek
+    rendition.on('resized', () => { clearTimeout(R.resizeTimer); R.resizeTimer = setTimeout(() => { if (rendition === R.rendition) keepPlace(true); }, 150); });
     return rendition;
   }
   /* CFI van het eerste woord dat nu linksboven op het scherm staat. */
@@ -493,10 +501,16 @@
           if (!node || node.nodeType !== 3 || !node.nodeValue.trim()) continue;
           // ook echt op dit scherm (niet een kolom ernaast)?
           const range = doc.createRange();
+          const onScreen = o => {
+            range.setStart(node, o); range.setEnd(node, o + 1);
+            const rc = range.getBoundingClientRect(), x = fr.left + rc.left;
+            return x >= vr.left - 6 && x < vr.right && fr.top + rc.top >= vr.top - 6;
+          };
           off = Math.min(off, node.nodeValue.length - 1);
-          range.setStart(node, off); range.setEnd(node, off + 1);
-          const rc = range.getBoundingClientRect(), x = fr.left + rc.left;
-          if (x < vr.left - 6 || x >= vr.right) continue;
+          if (!onScreen(off)) continue;
+          // de browser kan een paar letters te ver mikken: terug naar de eerste letter van het scherm
+          for (let n = 0; n < 12 && off > 0 && onScreen(off - 1); n++) off--;
+          onScreen(off);
           try { return c.cfiFromRange(range); } catch { return null; }
         }
       }
@@ -521,22 +535,23 @@
   function scroller() { const m = R.rendition && R.rendition.manager; return m && m.container; }
   async function switchFlow() {
     if (!R.book || !R.rendition) return;
-    const ttsAnchor = tts.anchor(), anchor = ttsAnchor || firstVisibleCfi();
-    const target = anchor || (R.loc && R.loc.start.cfi);
+    const place = R.place || (R.loc && R.loc.start.cfi);
     try { R.rendition.destroy(); } catch {}
     $('#viewer').innerHTML = '';
     makeRendition();
-    await go(target);
-    if (anchor && (ttsAnchor || !scrollMode())) await tts.reveal(anchor);
-    else if (anchor) pinScroll(anchor);
+    await go(place);
+    if (scrollMode()) pinScroll(place); else await tts.reveal(place);
     hud(ICONS.text, scrollMode() ? 'Scrollen' : 'Bladeren');
   }
 
   function closeReader(fromCode) {
-    tts.reset(); stopPin();
+    openSeq++;
+    stopPin(); stopFling();
     flushSave();
+    tts.reset();
+    clearTimeout(R.scrollTimer); clearTimeout(R.resizeTimer); clearTimeout(relayoutTimer);
     if (R.book) { try { R.book.destroy(); } catch {} }
-    Object.assign(R, { book: null, rendition: null, id: null, entry: null, loc: null, locationsReady: false, ttsCfi: null, restoring: false });
+    Object.assign(R, { book: null, rendition: null, id: null, entry: null, loc: null, locationsReady: false, place: null, moving: 0, scrolled: false, restoring: false });
     $('#viewer').innerHTML = '';
     closeSheets(); $('#toc').hidden = true;
     $('#reader').hidden = true; $('#library').hidden = false;
@@ -558,6 +573,7 @@
     }).catch(() => {});
   }
 
+  function showProgress() { onRelocated(R.loc); }
   function onRelocated(loc) {
     R.loc = loc;
     const start = loc.start;
@@ -571,9 +587,78 @@
     $('#r-pct').textContent = pct != null ? fmtPct(pct) : '…';
     $('#r-slider').disabled = pct == null;
     if (pct != null && !sliderDragging) $('#r-slider').value = Math.round(pct * 1000);
-    // opslaan: het eerste woord dat echt op het scherm staat (het beginpunt van epub.js is niet altijd precies)
-    if (!R.restoring) queueSave({ cfi: firstVisibleCfi() || start.cfi, pct: pct != null ? pct : R.prevPct || 0, chapter });
     tts.refresh();
+    keepPlace(false);
+  }
+
+  /* ---------- leesplek ----------
+     Er is één leesplek (R.place), voor lezen én luisteren. Die verandert alleen als de lezer zelf
+     bladert (move/scrolled) of als het voorlezen verdergaat (savePlace). Verschuift de tekst om een
+     andere reden, dan gaat het scherm terug naar de plek, en niet andersom. */
+  function savePlace(cfi) {
+    if (!cfi || !R.id || !R.book) return;
+    R.place = cfi;
+    let pct = null, chapter = '';
+    try { if (R.locationsReady) pct = R.book.locations.percentageFromCfi(cfi); } catch {}
+    try { const sec = R.book.spine.get(new ePub.CFI(cfi).spinePos); if (sec) chapter = chapterFor(sec.href); } catch {}
+    if (pct != null) R.prevPct = pct;
+    queueSave({ cfi, pct: pct != null ? pct : R.prevPct || 0, chapter });
+  }
+  function capturePlace() {
+    if (R.restoring || !R.rendition) return;
+    const cfi = firstVisibleCfi() || (!R.place && R.loc && R.loc.start.cfi);
+    if (cfi) savePlace(cfi);
+  }
+  /* De lezer gaat zelf ergens heen: daarna is dat de leesplek. */
+  async function move(fn) {
+    if (!R.rendition || R.restoring) return;
+    const rend = R.rendition;
+    tts.userNav(); stopPin();
+    R.moving++;
+    // epub.js meldt zich soms pas na een seconde; de pagina staat er dan allang
+    setTimeout(() => { if (rend === R.rendition && R.moving && !scrollMode()) capturePlace(); }, 80);
+    try { await fn(); } catch {}
+    if (rend !== R.rendition) return;
+    R.moving--;
+    if (!R.moving) { capturePlace(); if (R.loc) showProgress(); }
+  }
+  /* n pagina's vooruit (of terug) in één sprong, binnen het huidige hoofdstuk */
+  function turnPages(n) {
+    const rend = R.rendition, m = rend && rend.manager;
+    if (!m || !m.layout || !m.scrollBy || !m.container) return n > 0 ? rend && rend.next() : rend && rend.prev();
+    const max = m.container.scrollWidth - m.layout.delta;
+    const to = clamp(m.container.scrollLeft + n * m.layout.delta, 0, Math.max(0, max));
+    m.scrollBy(to - m.container.scrollLeft, 0, true);
+    return Promise.resolve(rend.reportLocation()).then(() => Promise.resolve(rend.currentLocation())).then(l => { if (rend === R.rendition && l && l.start) onRelocated(l); });
+  }
+  const nextPage = () => move(() => R.rendition.next());
+  const sectionNow = () => { const v = R.rendition && R.rendition.manager && R.rendition.manager.views; const f = v && v.first && v.first(); return f && f.section ? f.section.index : -1; };
+  const prevPage = () => move(async () => {
+    const before = sectionNow();
+    await R.rendition.prev();
+    // Naar het vorige hoofdstuk: epub.js zoekt de laatste pagina vóór onze lettergrootte is toegepast
+    // en komt dan midden in het hoofdstuk uit. Daarom zelf naar de echte laatste pagina.
+    if (!scrollMode() && sectionNow() < before) await turnPages(9999);
+  });
+  const jump = target => move(async () => { await go(target); if (/^epubcfi/.test(target)) await tts.reveal(target); });
+  /* Scrollweergave: opslaan zodra het scrollen even stilstaat. */
+  function scrolled() {
+    R.scrolled = true;
+    clearTimeout(R.scrollTimer); R.scrollTimer = setTimeout(settleScroll, 200);
+  }
+  function settleScroll() {
+    clearTimeout(R.scrollTimer);
+    if (R.scrolled) { R.scrolled = false; capturePlace(); }
+  }
+  let keeping = false;
+  async function keepPlace(force) {
+    if (keeping || !R.place || R.restoring || R.moving || R.scrolled || document.hidden || (g && g.type === 'scroll')) return;
+    if (tts.playing && !force) return;          // het voorlezen bladert zelf mee
+    if (scrollMode()) { if (force) pinScroll(R.place, 1500); return; }
+    const v = tts.where(R.place);
+    if (v && v.frac > 0) return;
+    keeping = true;
+    try { await tts.reveal(R.place); } finally { keeping = false; }
   }
   /* Leespositie: meteen (synchroon) in localStorage, zodat hij een plotseling afsluiten overleeft;
      de database volgt kort daarna. Bij openen telt de nieuwste van de twee. */
@@ -584,6 +669,9 @@
     clearTimeout(R.saveTimer); R.saveTimer = setTimeout(flushSave, 700);
   }
   function flushSave() {
+    // net gebladerd of nog aan het scrollen: eerst vastleggen wat er nu op het scherm staat
+    if (R.scrolled) settleScroll();
+    else if (R.moving && R.id) capturePlace();
     clearTimeout(R.saveTimer);
     const p = R.pendingPos && R.id ? Store.updateBook(R.id, { pos: R.pendingPos, lastRead: Date.now() }) : Promise.resolve();
     R.pendingPos = null;
@@ -596,8 +684,9 @@
   const inAndroidApp = sessionStorage.getItem('bw.android') === '1';
 
   async function quitApp() {
+    const saved = flushSave();    // leespositie eerst veilig opslaan
     tts.stop({ silent: true });
-    await flushSave();            // leespositie eerst veilig opslaan
+    await Promise.race([saved, new Promise(r => setTimeout(r, 800))]);
     releaseWake();
     // de Android-app vangt deze link op en sluit zichzelf af
     location.href = 'intent://close#Intent;scheme=bladwijzer;package=nl.twcinterim.bladwijzer;end';
@@ -605,7 +694,7 @@
   // Alleen in de Android-app kan de app zichzelf sluiten; elders de knop verbergen
   $$('.quit-btn').forEach(b => { b.hidden = !inAndroidApp; b.addEventListener('click', quitApp); });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) flushSave(); else if (!$('#reader').hidden) requestWake();
+    if (document.hidden) flushSave(); else if (!$('#reader').hidden) { requestWake(); keepPlace(false); }
   });
   window.addEventListener('pagehide', flushSave);
 
@@ -616,7 +705,7 @@
       const href = it.href;
       const sec = R.book.spine.get(href.split('#')[0]);
       R.tocFlat.push({ label: it.label.trim(), href, path: href.split('#')[0], spine: sec ? sec.index : -1 });
-      ol.append(el('li', {}, el('button', { class: depth === 1 ? 'sub' : depth > 1 ? 'sub2' : '', 'data-href': href, onclick: () => { tts.userNav(); go(href); $('#toc').hidden = true; hideUi(); } }, it.label.trim())));
+      ol.append(el('li', {}, el('button', { class: depth === 1 ? 'sub' : depth > 1 ? 'sub2' : '', 'data-href': href, onclick: () => { jump(href); $('#toc').hidden = true; hideUi(); } }, it.label.trim())));
       if (it.subitems && it.subitems.length) walk(it.subitems, depth + 1);
     });
     walk(toc, 0);
@@ -642,8 +731,7 @@
   slider.addEventListener('input', () => { sliderDragging = true; $('#r-pct').textContent = fmtPct(slider.value / 1000); });
   slider.addEventListener('change', () => {
     sliderDragging = false;
-    tts.userNav();
-    if (R.locationsReady) go(R.book.locations.cfiFromPercentage(slider.value / 1000));
+    if (R.locationsReady) jump(R.book.locations.cfiFromPercentage(slider.value / 1000));
   });
 
   /* ---------- opmaak toepassen ---------- */
@@ -685,17 +773,14 @@
     R.rendition.getContents().forEach(styleContents);
     if (layoutChanged) {
       clearTimeout(relayoutTimer);
-      // de plek vóór het herschikken onthouden: de voorgelezen zin, anders het eerste woord op het scherm
-      // (het 'paginabegin' van epub.js wijst bij lange alinea's naar het begin van de alinea, soms pagina's eerder)
-      const ttsAnchor = tts.anchor(), anchor = ttsAnchor || firstVisibleCfi();
-      const cfi = anchor || (R.loc && R.loc.start.cfi);
       relayoutTimer = setTimeout(async () => {
         if (!R.rendition) return;
+        const place = R.place || (R.loc && R.loc.start.cfi);
         // epub.js bladert na resize zelf naar een plek; geef hem meteen de juiste mee
-        R.rendition.resize(undefined, undefined, cfi || undefined);
-        if (cfi) await go(cfi);
-        if (anchor && (ttsAnchor || !scrollMode())) tts.reveal(anchor);
-        else if (anchor) pinScroll(anchor);
+        R.rendition.resize(undefined, undefined, place || undefined);
+        if (!place) return;
+        await go(place);
+        if (scrollMode()) pinScroll(place); else await tts.reveal(place);
       }, 120);
     }
   }
@@ -734,7 +819,7 @@
 
   /* ---------- balken en panelen ---------- */
   const uiShown = () => $('#reader').classList.contains('ui');
-  function showUi() { $('#reader').classList.add('ui'); }
+  function showUi() { $('#reader').classList.add('ui'); if (tts.active) tts.expandBar(); }
   function hideUi() { $('#reader').classList.remove('ui'); closeSheets(); }
   function closeSheets() { $('#sheet-format').hidden = true; $('#sheet-light').hidden = true; $('#sheet-tts').hidden = true; }
   function openSheet(id) {
@@ -755,26 +840,14 @@
     next: () => R.rendition ? R.rendition.next() : Promise.resolve(),
     prev: () => R.rendition ? R.rendition.prev() : Promise.resolve(),
     pageWidth: () => { const m = R.rendition && R.rendition.manager; return (m && m.layout && m.layout.delta) || 0; },
-    turn: n => {   // n pagina's vooruit (of terug) in één sprong, binnen het huidige hoofdstuk
-      const rend = R.rendition, m = rend && rend.manager;
-      if (!m || !m.layout || !m.scrollBy || !m.container) return n > 0 ? rend && rend.next() : rend && rend.prev();
-      const max = m.container.scrollWidth - m.layout.delta;
-      const to = clamp(m.container.scrollLeft + n * m.layout.delta, 0, Math.max(0, max));
-      m.scrollBy(to - m.container.scrollLeft, 0, true);
-      return Promise.resolve(rend.reportLocation()).then(() => Promise.resolve(rend.currentLocation())).then(l => { if (rend === R.rendition && l && l.start) onRelocated(l); });
-    },
+    turn: turnPages,
     scrollMode,
     scrollBy: dy => { const c = scroller(); if (c) c.scrollTop += dy; },
     viewport: () => $('#viewer'),
-    getTtsCfi: () => R.ttsCfi,
-    saveTtsCfi: cfi => { R.ttsCfi = cfi; if (R.id) Store.updateBook(R.id, { ttsCfi: cfi }).catch(() => {}); },
+    place: () => R.place,
+    savePlace,
     settings, saveSettings, toast,
     openSheet: id => { showUi(); openSheet(id); },
-    onLayout: () => {                    // ruimte voor de spelerbalk
-      // scrollen: tekst loopt gewoon door, opnieuw opbouwen is niet nodig (en traag)
-      if (scrollMode() && R.rendition) { const a = tts.anchor(); if (a) setTimeout(() => tts.reveal(a), 60); return; }
-      applyReader(true);
-    },
   });
 
   /* ---------- gebaren (tikken, vegen, knijpen, helderheid op linkerrand) ---------- */
@@ -796,7 +869,7 @@
     const tick = now => {
       const c = scroller(); if (!c) return (flingRaf = null);
       const dt = Math.min(40, now - last); last = now;
-      c.scrollTop += v * dt;
+      c.scrollTop += v * dt; scrolled();
       v *= Math.pow(0.995, dt);
       flingRaf = Math.abs(v) > 0.03 ? requestAnimationFrame(tick) : null;
     };
@@ -827,7 +900,7 @@
     }
     if (g.type === 'scroll') {
       const c = scroller(); if (!c) return;
-      c.scrollTop = g.s0 - (e.clientY - g.y0);
+      c.scrollTop = g.s0 - (e.clientY - g.y0); scrolled();
       g.hist.push({ y: e.clientY, t: performance.now() });
       if (g.hist.length > 6) g.hist.shift();
       return;
@@ -861,15 +934,14 @@
     if (!R.rendition) return;
     if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.2 && dt < 900) {
       if (uiShown()) hideUi();
-      tts.userNav();
-      return dx < 0 ? R.rendition.next() : R.rendition.prev();
+      return dx < 0 ? nextPage() : prevPage();
     }
     if (Math.abs(dx) < 12 && Math.abs(dy) < 12) {
       if (!$('#toc').hidden) { $('#toc').hidden = true; return; }
       if (uiShown()) return hideUi();
       const x = e.clientX / innerWidth;
-      if (x < 0.3) { tts.userNav(); R.rendition.prev(); }
-      else if (x > 0.7) { tts.userNav(); R.rendition.next(); }
+      if (x < 0.3) prevPage();
+      else if (x > 0.7) nextPage();
       else showUi();
     }
   }
@@ -879,17 +951,17 @@
   gz.addEventListener('wheel', e => {
     if (!R.rendition) return;
     e.preventDefault();
-    if (scrollMode()) { const c = scroller(); if (c) { stopFling(); stopPin(); tts.userNav(); c.scrollTop += e.deltaY; } return; }
+    if (scrollMode()) { const c = scroller(); if (c) { stopFling(); stopPin(); tts.userNav(); c.scrollTop += e.deltaY; scrolled(); } return; }
     if (Math.abs(e.deltaY) < 20 || wheelLock) return;
     wheelLock = true; setTimeout(() => (wheelLock = false), 350);
-    tts.userNav(); e.deltaY > 0 ? R.rendition.next() : R.rendition.prev();
+    e.deltaY > 0 ? nextPage() : prevPage();
   }, { passive: false });
   let wheelLock = false;
 
   document.addEventListener('keydown', e => {
-    if ($('#reader').hidden || !R.rendition) return;
-    if (['ArrowRight', 'PageDown', ' '].includes(e.key)) { e.preventDefault(); tts.userNav(); R.rendition.next(); }
-    else if (['ArrowLeft', 'PageUp'].includes(e.key)) { e.preventDefault(); tts.userNav(); R.rendition.prev(); }
+    if ($('#reader').hidden || !R.rendition || document.querySelector('dialog[open]')) return;
+    if (['ArrowRight', 'PageDown', ' '].includes(e.key)) { e.preventDefault(); nextPage(); }
+    else if (['ArrowLeft', 'PageUp'].includes(e.key)) { e.preventDefault(); prevPage(); }
     else if (e.key === 'Escape') uiShown() ? hideUi() : history.back();
   });
 
