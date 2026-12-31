@@ -10,7 +10,7 @@
 const BwSpeech = (() => {
   'use strict';
   const MAX_SENTENCE = 900;     // langere zinnen worden opgeknipt (server: max 1500 tekens)
-  const CHUNK_MAX = 600;        // zoveel tekens tegelijk inspreken
+  const CHUNK_MAX = 450;        // zoveel tekens tegelijk inspreken
   const CHUNK_MIN = 250;        // korte alinea's (dialoog) bundelen tot ongeveer deze lengte
 
   /* Onzichtbare tekens: zachte afbreekstreepjes, nulbreedte-spaties e.d. */

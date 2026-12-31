@@ -2,7 +2,7 @@
    Boeken zelf staan in IndexedDB, niet hier.
    Online: altijd eerst de nieuwste versie van de server (dus updates komen direct door).
    Offline of traag netwerk: de bewaarde versie. */
-const CACHE = 'bladwijzer-v8';
+const CACHE = 'bladwijzer-v9';
 const ASSETS = [
   './', 'index.html', 'css/app.css',
   'js/config.js', 'js/store.js', 'js/drive.js', 'js/speech.js', 'js/tts.js', 'js/app.js',

@@ -183,12 +183,15 @@ window.BwTts = function (ctx) {
     if (jobs.size > 20) jobs.delete(jobs.keys().next().value);
     return job;
   }
+  async function decode(blob) {
+    const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    return new Ctx(1, 1, 16000).decodeAudioData(await blob.arrayBuffer());
+  }
   /* Begintijd van elke zin; null als de audio niet te ontleden is (dan schatten op de speelduur). */
   async function sentenceTimes(blob, lens) {
     if (lens.length < 2) return [0];
     try {
-      const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-      const buf = await new Ctx(1, 1, 16000).decodeAudioData(await blob.arrayBuffer());
+      const buf = await decode(blob);
       return BwSpeech.alignSamples(buf.getChannelData(0), buf.sampleRate, lens);
     } catch { return null; }
   }
@@ -223,27 +226,27 @@ window.BwTts = function (ctx) {
   /* =====================================================================
      STEMMEN
      ===================================================================== */
-  function voice() { return ctx.settings.ttsVoice || 'nl-NL-Chirp3-HD-Aoede'; }
+  function voice() { return ctx.settings.ttsVoice || 'Gemini-Algieba'; }
 
   async function loadVoices(force) {
-    const cached = JSON.parse(localStorage.getItem('bw.tts.voices') || 'null');
+    const cached = JSON.parse(localStorage.getItem('bw.tts.voices2') || 'null');
     if (!force && cached && cached.t > Date.now() - 7 * 864e5) return cached.list;
     const tok = Drive.token();
     if (!tok || !Drive.hasEmail() || !navigator.onLine) { if (cached) return cached.list; throw err('Log in om de stemmen te zien', { needAuth: true }); }
     const r = await fetch(BASE + '/voices', { headers: { Authorization: 'Bearer ' + tok } });
     if (!r.ok) { if (cached) return cached.list; throw err((await r.json().catch(() => ({}))).error || 'Stemmen ophalen mislukt', { needAuth: r.status === 401 || r.status === 403 }); }
     const list = (await r.json()).voices || [];
-    localStorage.setItem('bw.tts.voices', JSON.stringify({ t: Date.now(), list }));
+    localStorage.setItem('bw.tts.voices2', JSON.stringify({ t: Date.now(), list }));
     return list;
   }
   async function ensureVoice() {
     if (ctx.settings.ttsVoice) return;
     const list = await loadVoices();
-    const pick = list.find(v => v.type === 'Chirp HD' && v.gender === 'FEMALE') || list.find(v => v.type === 'Chirp HD') || list[0];
+    const pick = list.find(v => v.name === 'Gemini-Algieba') || list.find(v => v.type === 'Chirp HD' && v.gender === 'FEMALE') || list.find(v => v.type === 'Chirp HD') || list[0];
     if (pick) { ctx.settings.ttsVoice = pick.name; ctx.saveSettings(); }
   }
   function voiceLabel(v) {
-    const short = v.name.replace(/^nl-NL-/, '').replace(/^(Chirp3-HD|Chirp-HD|Wavenet|Neural2|Standard)-/, '');
+    const short = v.name.replace(/^nl-NL-/, '').replace(/^(Gemini|Chirp3-HD|Chirp-HD|Wavenet|Neural2|Standard)-/, '');
     const g = { FEMALE: 'vrouw', MALE: 'man' }[v.gender] || '';
     return `${short} · ${v.type}${g ? ', ' + g : ''}`;
   }
@@ -388,7 +391,12 @@ window.BwTts = function (ctx) {
     if (!S.track || S.track.key !== key || S.track.si !== c.si || S.track.from !== c.from || !audio.src) {
       S.track = null; S.loading = true; update();
       let got;
-      try { got = await getAudio(c.text, voice(), c.lens); } catch (e) { if (gen === S.gen) fail(e); return; }
+      // de natuurlijke stemmen hebben even nodig: melden, en het volgende stuk alvast mee laten lopen
+      const slow = setTimeout(() => { if (gen === S.gen && S.loading && S.playing) ctx.toast('De stem spreekt dit stuk in, een paar tellen…', 6000); }, 1500);
+      const job = getAudio(c.text, voice(), c.lens);
+      job.catch(() => {}).then(() => clearTimeout(slow));
+      if (S.playing) prefetch(ptr, gen);
+      try { got = await job; } catch (e) { if (gen === S.gen) fail(e); return; }
       if (gen !== S.gen) return;
       S.switching = true;
       if (curUrl) URL.revokeObjectURL(curUrl);

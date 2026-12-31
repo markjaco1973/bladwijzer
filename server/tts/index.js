@@ -1,7 +1,7 @@
 /* Bladwijzer — tussenserver voor voorlezen.
  *
  * Draait als Cloud Run function onder een eigen serviceaccount dat alleen
- * Text-to-Speech mag gebruiken. Er bestaat dus nergens een API-sleutel.
+ * Text-to-Speech en Gemini (Vertex AI) mag gebruiken. Er bestaat dus nergens een API-sleutel.
  *
  * De app stuurt het Google-toegangstoken van de gebruiker mee. Hier wordt
  * gecontroleerd dat het token voor de Bladwijzer-Client-ID is uitgegeven en
@@ -27,6 +27,25 @@ const DAILY_CHAR_LIMIT = Number(process.env.DAILY_CHAR_LIMIT) || 300000;
 const MAX_TEXT = 1500;           // tekens per verzoek
 const LANG = 'nl-NL';
 const TTS = 'https://texttospeech.googleapis.com/v1';
+
+/* Gemini-stemmen: veel natuurlijker, en ze krijgen een leesopdracht mee. In de app heten ze 'Gemini-<naam>'.
+   Weigert Gemini een stuk (storing of inhoudsfilter) of klopt de duur niet, dan spreekt de Chirp-stem met dezelfde naam het in. */
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash-tts';
+const GEMINI_VOICES = { Algieba: 'MALE', Charon: 'MALE', Aoede: 'FEMALE', Sulafat: 'FEMALE' };
+// In het Engels: een Nederlandse opdracht leest Gemini hardop mee voor
+const GEMINI_PROMPT = 'Read aloud in a warm, calm, natural tone, like an experienced Dutch audiobook narrator, ' +
+  'with lively but restrained dialogue.';
+
+// Bij heel korte tekst ('Ja.', 'Hoofdstuk 4') is Gemini onbetrouwbaar; de Chirp-stem is dan ook sneller
+const GEMINI_MIN_CHARS = 40;
+
+/* Duur van ogg/opus in seconden: de tijdstempel (48 kHz) van de laatste ogg-pagina. */
+function oggSeconds(buf) {
+  const at = buf.lastIndexOf('OggS');
+  return at < 0 || at + 14 > buf.length ? 0 : Number(buf.readBigInt64LE(at + 6)) / 48000;
+}
+/* Past de duur bij de tekst? Te kort = afgebroken, te lang = er is iets bij verzonnen. */
+function plausible(seconds, chars) { return seconds > chars / 25 && seconds < 2.5 + chars / 9; }
 
 function list(v) { return String(v || '').split(',').map(s => s.trim()).filter(Boolean); }
 
@@ -83,12 +102,14 @@ let voicesCache = null;
 async function voices() {
   if (voicesCache && voicesCache.exp > Date.now()) return voicesCache.list;
   const data = await google('/voices?languageCode=' + LANG);
+  const gemini = Object.entries(GEMINI_VOICES).map(([n, gender]) => ({ name: 'Gemini-' + n, gender, type: 'Gemini' }));
   const out = (data.voices || [])
     .filter(v => (v.languageCodes || []).includes(LANG))
     .map(v => ({ name: v.name, gender: v.ssmlGender, type: voiceType(v.name) }))
     .sort((a, b) => rank(a.type) - rank(b.type) || a.name.localeCompare(b.name));
-  voicesCache = { list: out, exp: Date.now() + 6 * 3600 * 1000 };
-  return out;
+  const all = [...gemini, ...out];
+  voicesCache = { list: all, exp: Date.now() + 6 * 3600 * 1000 };
+  return all;
 }
 function voiceType(name) {
   if (/Chirp3-HD|Chirp-HD/i.test(name)) return 'Chirp HD';
@@ -105,14 +126,31 @@ async function synthesize({ text, voice, encoding }) {
   encoding = encoding === 'MP3' ? 'MP3' : 'OGG_OPUS';
   if (!text) throw httpError(400, 'Geen tekst');
   if (text.length > MAX_TEXT) throw httpError(400, 'Tekst te lang (max ' + MAX_TEXT + ' tekens)');
-  if (!/^nl-NL-[A-Za-z0-9-]+$/.test(voice)) throw httpError(400, 'Ongeldige stem');
+  const gem = /^Gemini-([A-Za-z]+)$/.exec(voice);
+  if (gem ? !Object.hasOwn(GEMINI_VOICES, gem[1]) : !/^nl-NL-[A-Za-z0-9-]+$/.test(voice)) throw httpError(400, 'Ongeldige stem');
   spend(text.length);
+  const type = encoding === 'MP3' ? 'audio/mpeg' : 'audio/ogg';
+  if (gem) {
+    for (let i = 0; i < 2 && text.length >= GEMINI_MIN_CHARS; i++) {
+      try {
+        const data = await google('/text:synthesize', {
+          input: { text, prompt: GEMINI_PROMPT },
+          voice: { languageCode: LANG, name: gem[1], modelName: GEMINI_MODEL },
+          audioConfig: { audioEncoding: encoding },
+        });
+        const audio = Buffer.from(data.audioContent || '', 'base64');
+        if (encoding === 'MP3' ? audio.length : plausible(oggSeconds(audio), text.length)) return { audio, type, engine: 'gemini' };
+        console.warn('Gemini poging', i + 1, 'afgekeurd:', oggSeconds(audio).toFixed(1) + 's bij', text.length, 'tekens');
+      } catch (e) { console.warn('Gemini poging', i + 1, 'mislukt:', e.message); }
+    }
+    voice = LANG + '-Chirp3-HD-' + gem[1];
+  }
   const data = await google('/text:synthesize', {
     input: { text },
     voice: { languageCode: LANG, name: voice },
     audioConfig: { audioEncoding: encoding },
   });
-  return { audio: Buffer.from(data.audioContent, 'base64'), type: encoding === 'MP3' ? 'audio/mpeg' : 'audio/ogg' };
+  return { audio: Buffer.from(data.audioContent, 'base64'), type, engine: gem ? 'vangnet' : 'google' };
 }
 
 /* ---------- HTTP ---------- */
@@ -139,8 +177,9 @@ functions.http('tts', async (req, res) => {
       return res.json({ voices: await voices() });
     }
     if (req.method === 'POST' && path === '/synthesize') {
-      const { audio, type } = await synthesize(req.body || {});
+      const { audio, type, engine } = await synthesize(req.body || {});
       res.set('Content-Type', type);
+      res.set('X-Voice-Engine', engine);
       res.set('Cache-Control', 'private, max-age=31536000, immutable');
       return res.send(audio);
     }

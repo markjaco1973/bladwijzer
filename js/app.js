@@ -43,6 +43,8 @@
   /* ---------- instellingen ---------- */
   const DEFAULTS = { fontSize: 20, lineHeight: 1.55, margin: 18, font: 'orig', align: 'justify', theme: 'sepia', brightness: 100, warmth: 0, keepAwake: true, ttsVoice: '', ttsRate: 1, flow: 'paged' };
   const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('bw.reader') || '{}'));
+  // eenmalig: de keuze voor de Gemini-stem overnemen (daarna gewoon te wijzigen)
+  if (!settings.ttsGemini) { settings.ttsVoice = 'Gemini-Algieba'; settings.ttsGemini = true; localStorage.setItem('bw.reader', JSON.stringify(settings)); }
   const saveSettings = () => localStorage.setItem('bw.reader', JSON.stringify(settings));
   const THEMES = {
     day:   { bg: '#fbf8f1', fg: '#1f1d1a', link: '#8a3324' },
